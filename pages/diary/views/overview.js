@@ -208,6 +208,11 @@
     async function refresh() {
       var data = await ctx.apiGet("status", { who: ctx.who() });
       ctx.mergeOptions(data.who_options);
+      /* 陪伴内核状态卡（未接管旧核心功能，只报事实）：拉不到不挡总览。 */
+      var kernel = null;
+      try {
+        kernel = await ctx.apiGet("companionStatus", {});
+      } catch (error) { kernel = null; }
       var UI = ctx.UI;
       UI.clear(holder);
 
@@ -238,6 +243,7 @@
       var whoTitle = whoId ? (whoName || whoId) : "（未选）";
       var whoSub = whoId && whoName ? whoId : "面板按人组织";
       var wide = function (el) { el.className += " bento-wide"; return el; };
+      var kernelReady = !!(kernel && kernel.state === "ready");
       var grid = UI.h("div", { class: "grid bento" }, [
         wide(UI.card("此刻心情", mood.word || "（还没情绪）",
           signCoord(mood.valence) + (mood.updated_at ? " · " + UI.shortTime(mood.updated_at) : ""),
@@ -247,6 +253,8 @@
         UI.card("基调", "最近一直是" + (Number(base.valence) >= 0 ? "偏暖" : "偏冷") + "的", signCoord(base.valence)),
         UI.card("今日主动", String(today.total || 0), "共 " + (today.by_session || 0) + " 个会话 · " + (today.date || "")),
         UI.card("累计主动记录", String(data.log_total === undefined ? 0 : data.log_total), "确认发出去的条数"),
+        UI.card("陪伴内核", kernel ? (kernelReady ? "就绪" : "未就绪") : "（状态未知）",
+          kernel ? (kernelReady ? "聊天 / 主动生成 / 日记写作用她的新角色" : String(kernel.reason || "").slice(0, 60)) : "拉不到状态，稍后刷新"),
         UI.card("对谁", whoTitle, whoSub),
       ]);
 

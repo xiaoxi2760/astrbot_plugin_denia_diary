@@ -41,6 +41,8 @@ SUBSYSTEMS: tuple[str, ...] = ("diary", "notebook", "state", "proactive", "greet
 
 INT_LIMITS: dict[str, tuple[int, int]] = {
     "pet_bridge.port": (1024, 65535),
+    "companion.max_tool_steps": (1, 64),
+    "companion.turn_timeout_seconds": (5, 600),
     "diary.edit_within_days": (1, 60),
     "diary.max_chars": (200, 20000),
     "diary.nudge_after_hour": (0, 23),
@@ -303,6 +305,15 @@ _PET_BRIDGE_DEFAULTS: dict[str, Any] = {
     "enabled": False, "host": "127.0.0.1", "port": 6196, "agent_id": "yaya",
 }
 
+_COMPANION_DEFAULTS: dict[str, Any] = {
+    "enabled": False,
+    "provider_id": "",
+    "default_characters": {},
+    "max_tool_steps": 8,
+    "turn_timeout_seconds": 90,
+}
+"""陪伴聊天内核组（契约固定的五个键；B 的生活/HTTP/UI 配置不塞进这里）。"""
+
 _BOT_ISOLATION_DEFAULTS: dict[str, Any] = {
     "enable": False, "legacy_platform_id": "",
 }
@@ -362,6 +373,7 @@ def default_config() -> dict[str, Any]:
         "greeting": _greeting_defaults(),
         "voice": dict(_VOICE_DEFAULTS),
         "pet_bridge": dict(_PET_BRIDGE_DEFAULTS),
+        "companion": dict(_COMPANION_DEFAULTS),
         "bot_isolation": dict(_BOT_ISOLATION_DEFAULTS),
         "per_instance": {},
         "outbound": dict(_OUTBOUND_DEFAULTS),
@@ -398,6 +410,7 @@ class Settings:
     greeting: Mapping[str, Any] = field(default_factory=_greeting_defaults)
     voice: Mapping[str, Any] = field(default_factory=lambda: dict(_VOICE_DEFAULTS))
     pet_bridge: Mapping[str, Any] = field(default_factory=lambda: dict(_PET_BRIDGE_DEFAULTS))
+    companion: Mapping[str, Any] = field(default_factory=lambda: dict(_COMPANION_DEFAULTS))
     bot_isolation: Mapping[str, Any] = field(default_factory=lambda: dict(_BOT_ISOLATION_DEFAULTS))
     per_instance: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     outbound: Mapping[str, Any] = field(default_factory=lambda: dict(_OUTBOUND_DEFAULTS))
@@ -542,6 +555,7 @@ def load_settings(raw: Mapping[str, Any] | None) -> Settings:
 
     voice = _as_voice(src.get("voice"), warnings)
     pet_bridge = _as_pet_bridge(src.get("pet_bridge"), warnings)
+    companion = _as_companion(src.get("companion"), warnings)
     bot_isolation = _as_bot_isolation(src.get("bot_isolation"), warnings)
     per_instance = _as_per_instance(src.get("per_instance"), warnings)
 
@@ -570,6 +584,7 @@ def load_settings(raw: Mapping[str, Any] | None) -> Settings:
         greeting=dict(greeting),
         voice=dict(voice),
         pet_bridge=dict(pet_bridge),
+        companion=dict(companion),
         bot_isolation=dict(bot_isolation),
         per_instance={scope: dict(item) for scope, item in per_instance.items()},
         outbound=dict(outbound),
@@ -601,6 +616,45 @@ def _as_pet_bridge(value: Any, warnings: list[str]) -> dict[str, Any]:
         warnings.append("pet_bridge 配置无效，已关闭设备监听并回落安全默认值")
         enabled = False
     return {"enabled": enabled, "host": host, "port": port, "agent_id": agent_id}
+
+
+def _as_companion(value: Any, warnings: list[str]) -> dict[str, Any]:
+    """陪伴聊天内核组（契约五键）。类型不对的键回落默认值并记 warning；
+    语义级校验（是否足以启动内核）在 ``integration.companion.validate_kernel_config``。"""
+    raw = value if isinstance(value, Mapping) else {}
+    if value is not None and not isinstance(value, Mapping):
+        warnings.append("companion 不是对象，全部使用默认值")
+    enabled = _as_bool(raw.get("enabled"), False, "companion.enabled", warnings)
+    provider_id = _as_text(raw.get("provider_id"))[:200]
+    mapping_raw = raw.get("default_characters")
+    default_characters: dict[str, str] = {}
+    if mapping_raw is not None and not isinstance(mapping_raw, Mapping):
+        warnings.append("companion.default_characters 不是对象，已忽略")
+        mapping_raw = {}
+    if isinstance(mapping_raw, Mapping):
+        for key, item in mapping_raw.items():
+            scope_key, character = _as_text(key), _as_text(item)
+            if not scope_key or not character:
+                warnings.append("companion.default_characters 里有空键或空角色 ID，已忽略该条")
+                continue
+            default_characters[scope_key] = character
+    steps = raw.get("max_tool_steps", 8)
+    if isinstance(steps, bool) or not isinstance(steps, int) or steps <= 0:
+        if steps is not None and not isinstance(steps, int):
+            warnings.append("companion.max_tool_steps 不是正整数，使用默认 8")
+        steps = 8
+    timeout = raw.get("turn_timeout_seconds", 90)
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+        if timeout is not None and not isinstance(timeout, (int, float)):
+            warnings.append("companion.turn_timeout_seconds 不是正数，使用默认 90")
+        timeout = 90
+    return {
+        "enabled": enabled,
+        "provider_id": provider_id,
+        "default_characters": default_characters,
+        "max_tool_steps": steps,
+        "turn_timeout_seconds": float(timeout),
+    }
 
 
 def _as_bot_isolation(value: Any, warnings: list[str]) -> dict[str, Any]:

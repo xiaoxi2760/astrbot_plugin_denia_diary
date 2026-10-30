@@ -45,9 +45,6 @@
     voiceStatus: "voice/status",
     settings: "settings",
     settingsReset: "settings/reset",
-    petDevices: "pet/devices",
-    petDeviceIssue: "pet/devices/issue",
-    petDeviceRevoke: "pet/devices/revoke",
     portrait: "portrait",
     portraitUpload: "portrait/upload",
     portraitSelect: "portrait/select",
@@ -63,11 +60,26 @@
        且禁止拼 query，所以隔离模式必须换成 data_url 走 POST）。
        body: {scope_id, name, data_url} */
     portraitUploadData: "portrait/upload-data",
-    coreSnapshot: "core/snapshot",
-    coreAction: "core/action",
-    petChatDevices: "pet/chat-devices",
-    petChatDeviceIssue: "pet/chat-devices/issue",
-    petChatDeviceRevoke: "pet/chat-devices/revoke",
+    petV3Devices: "pet/v3-devices",
+    petV3DeviceIssue: "pet/v3-devices/issue",
+    petV3DeviceRevoke: "pet/v3-devices/revoke",
+    /* ---- 陪伴内核（角色 / 记忆）管理：只经内核公共方法 ---- */
+    companionStatus: "companion/status",
+    companionRoles: "companion/roles",
+    companionRoleCreate: "companion/roles/create",
+    companionRoleUpdate: "companion/roles/update",
+    companionMemories: "companion/memories",
+    companionMemoryCreate: "companion/memories/create",
+    companionMemoryUpdate: "companion/memories/update",
+    companionMemoryArchive: "companion/memories/archive",
+    companionMemoryRestore: "companion/memories/restore",
+    /* 名单：聊天许可名单与亲密对象名单（同一个服务端判定） */
+    companionAccess: "companion/access",
+    companionAccessSave: "companion/access/save",
+    /* 默认角色：QQ 接管与主动消息用它（键＝实例 scope，用户不用手写） */
+    companionDefaultCharacterSet: "companion/default-character/set",
+    /* 旧核心管理页与 v1/v2 设备接口已退出新主线（达妮娅陪伴）：
+       没有观测值、榜单、云崽预设、旧凭据入口，也不再有第二个聊天后端。 */
   };
 
   /* **不带 scope 的接口**：实例清单本身（拿它才能知道有哪些实例）。
@@ -75,19 +87,18 @@
      前端不往这些业务接口里塞 scope_id。 */
   var HOST_ENDPOINTS = { instances: true };
 
+  /* 常用导航五区（总览 / 角色与记忆 / 日记与生活 / 连接 / 设置）；
+     次要诊断收进高级区（advanced: true，渲染时加分隔标签）。 */
   var TABS = [
     { key: "overview", title: "总览", note: "此刻状态" },
-    { key: "life", title: "今天", note: "她的安排与进展" },
-    { key: "imagery", title: "生图", note: "画一下现在的她（按需）" },
-    { key: "diary", title: "日记", note: "改 · 删 · 回收站" },
-    { key: "notebook", title: "小本本", note: "事实与约定" },
-    { key: "affinity", title: "熟悉度", note: "榜与档位" },
-    { key: "proactive", title: "曲线与主动", note: "情绪曲线 + 主动消息" },
-    { key: "social", title: "群社交", note: "登记 · 话题 · bot 短聊" },
-    { key: "core", title: "核心", note: "人设 · 历史 · 长期记忆 · 好感度与观测值" },
-    { key: "devices", title: "桌宠连接", note: "统一聊天 · 设备配对与撤销" },
-    { key: "data", title: "数据", note: "坐标 · 数据文件" },
+    { key: "roles", title: "角色与记忆", note: "人设 · 风格 · 关系边界 · 人物记忆" },
+    { key: "journal", title: "日记与生活", note: "今天 · 日记 · 小本本 · 熟悉度" },
+    { key: "connection", title: "连接", note: "陪伴设备（v3）· 配对与撤销" },
     { key: "settings", title: "设置", note: "全部配置项，改完即生效" },
+    { key: "proactive", title: "曲线与主动", note: "高级 · 情绪曲线 + 主动消息", advanced: true },
+    { key: "social", title: "群社交", note: "高级 · 登记 · 话题 · bot 短聊", advanced: true },
+    { key: "imagery", title: "生图", note: "高级 · 画一下现在的她（按需）", advanced: true },
+    { key: "data", title: "数据", note: "高级 · 坐标 · 数据文件", advanced: true },
   ];
 
   var WHO_KEY = "denia.diary.who";
@@ -801,15 +812,16 @@
   function factoryFor(key) {
     var makers = {
       overview: global.createOverviewView,
-      life: global.createLifeView,
+      roles: global.createRolesView,
+      journal: global.createJournalView,
+      connection: global.createConnectionView,
       imagery: global.createImageryView,
       diary: global.createDiaryView,
+      life: global.createLifeView,
       notebook: global.createNotebookView,
       affinity: global.createAffinityView,
       proactive: global.createProactiveView,
       social: global.createSocialView,
-      core: global.createCoreView,
-      devices: global.createChatDevicesView,
       data: global.createDataView,
       settings: global.createSettingsView,
     };
@@ -880,10 +892,16 @@
     var holder = document.getElementById("tabs");
     if (!holder) return;
     UI.clear(holder);
+    var advancedStarted = false;
     TABS.forEach(function (item) {
+      if (item.advanced && !advancedStarted) {
+        advancedStarted = true;
+        holder.appendChild(UI.h("div", { class: "tab-group", text: "高级", "aria-hidden": "true" }));
+      }
       holder.appendChild(UI.h("button", {
-        class: "tab",
+        class: "tab" + (item.advanced ? " tab-advanced" : ""),
         "data-key": item.key,
+        "data-advanced": item.advanced ? "1" : "",
         type: "button",
         role: "tab",
         id: "tab-" + item.key,

@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "companion-v3/error.schema.json",
+  "title": "v3 错误响应",
+  "type": "object",
+  "required": ["protocol_version", "ok", "error_code"],
+  "properties": {
+    "protocol_version": {"const": 3},
+    "ok": {"const": false},
+    "error_code": {
+      "enum": [
+        "invalid_request",
+        "not_found",
+        "forbidden",
+        "conflict",
+        "uncertain",
+        "unavailable",
+        "rate_limited",
+        "method_not_allowed",
+        "unauthorized",
+        "request_too_large"
+      ]
+    }
+  },
+  "additionalProperties": false,
+  "notes": "error_code 不携带私密内容；HTTP 状态映射见 README.md。"
+}

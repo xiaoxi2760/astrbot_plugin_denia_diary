@@ -85,8 +85,7 @@ from .core.imagery import Imagery
 from .core.greeting.store import GreetingStore
 from .core.life import Life
 from .core.notebook import Notebook, NotebookStore
-from .core.pet_state import DeviceStore, build_snapshot as build_pet_snapshot
-from .core.pet_state.chat_devices import ChatDeviceStore
+from .core.pet_state.v3_devices import V3DeviceStore
 from .pet_bridge.server import PetStateServer
 from .core.proactive import Proactive
 from .core.proactive import diagnostics
@@ -101,6 +100,8 @@ from .core.voice import listen as voice_listen_mod
 from .core.voice import artifacts as voice_artifacts_mod
 from .core.voice import status as voice_status_mod
 from .web_api import register_all
+from .integration.companion import CompanionWiring
+from .integration.companion_records import field_of, record_to_dict
 from .integration.diary_service import DiaryServiceV1, EmptyDiary, NotebookWithoutFacts
 
 try:  # pragma: no cover - 取决于 AstrBot 版本（``extra_user_content_parts`` 的内容块类型）
@@ -159,6 +160,17 @@ CONFIRMED_EXTRA = f"{PLUGIN_NAME}#proactive-confirmed"
 重复回调（宿主重放 / 她一轮里连调两次同一个工具）不再重复写 ``last_sent_at`` 与
 发送记录——记录是"她这次找过你"的记账，不是平台消息条数。
 """
+
+COMPANION_TURN_EXTRA = "denia_companion_turn_id"
+"""陪伴内核接管本轮时在事件上写的约定 extra 键（《并行接口约定》第四节）。
+
+内核的 QQ 适配器接管事件时设置它并抑制宿主默认回复；本插件的旧日记钩子看到这个键
+就**整轮退出**——不重复 prepare、不重复记账、不再回复，避免同一回合双写。
+"""
+
+_ALL_EVENT_TYPE = getattr(getattr(filter, "EventMessageType", None), "ALL", None)
+"""全量事件类型（内核事件转发入口用）。宿主版本偏老没有 ``ALL`` 时为 ``None``：
+转发钩子整个不注册，其余功能不受影响（内核接管能力退化为不可用，明确可见）。"""
 
 _GROUP_EVENT_TYPE = getattr(getattr(filter, "EventMessageType", None), "GROUP_MESSAGE", None)
 """群消息事件类型（群社交观察入口用）。
@@ -378,13 +390,14 @@ class DeniaDiary(Star):
         self._voice_states: dict[str, dict] = {}
         self._voice_artifacts: dict[str, str] = {}
         self._voice_ledger_path = self._host_layout.base_dir / voice_artifacts_mod.LEDGER_FILENAME
-        # 设备台账固定在宿主根目录（v1 通道只服务显式绑定的 legacy 实例）。
-        self._pet_devices = DeviceStore(self._host_layout.base_dir / "pet-devices.json")
-        self._pet_chat_devices = ChatDeviceStore(self._host_layout.base_dir / "pet-chat-devices.json")
-        self._pet_server = PetStateServer(self._pet_snapshot, self._pet_authenticate, v2_callbacks={
-            "authenticate": self._pet_v2_authenticate, "active": self._pet_v2_binding_active,
-            "capabilities": self._pet_v2_capabilities, "chat": self._pet_v2_chat, "query": self._pet_v2_query,
-        })
+        # v3 设备凭据台账：专用目录（companion/devices/），与旧 v1/v2 台账文件互不相干；
+        # 新主线不读取、不升级、不复用旧凭据。
+        self._companion_devices = V3DeviceStore(
+            self._host_layout.base_dir / "companion" / "devices" / "companion-devices.json"
+        )
+        # 陪伴内核接线：启动门 / 事件转发 / v3 业务回调（生产只认 A 的真实工厂）。
+        self._companion = CompanionWiring(self, self._companion_devices)
+        self._pet_server = self._make_pet_server()
         self._pet_bridge_lock = asyncio.Lock()
         self._pet_listener_error = ""
         self._pet_listener_config = None
@@ -627,6 +640,11 @@ class DeniaDiary(Star):
         await self._setup_proactive_job()
         await self._setup_life_loop()
         await self._setup_pet_bridge()
+        # 陪伴内核（任务一 A 的真实工厂）：失败不阻塞其余功能，状态与原因可在面板看到，
+        # 新聊天会被明确拒绝——绝不退回测试替身或旧核心。
+        await self._companion.start()
+        if self._companion.state != "ready":
+            logger.warning("[%s] 陪伴内核未就绪：%s", PLUGIN_NAME, self._companion.reason)
 
     async def terminate(self) -> None:
         """插件卸载 / 热重载前调用：把熟悉度合并写窗口的增量冲到盘上（正常关闭不丢互动计数）。
@@ -635,6 +653,7 @@ class DeniaDiary(Star):
         第 20 步多了一件：本地出图的**常驻浏览器**要收掉——它是插件起的后台 Chromium 进程，
         没人管的话会一直挂在任务栏上占内存。
         """
+        await self._companion.close()
         await self.integration_service_v1.close()
         async with self._pet_bridge_lock:
             self._pet_terminated = True
@@ -736,8 +755,11 @@ class DeniaDiary(Star):
         result["warnings"] = list(resolved.warnings)
         await self._setup_life_loop()
         await self._setup_pet_bridge()
+        await self._companion.configure()
         if self._pet_listener_error:
             result["warnings"].append(self._pet_listener_error)
+        if self._companion.reason:
+            result["warnings"].append(self._companion.reason)
 
         # 4) 巡检间隔变了必须重建 job（basic handler 只在内存注册表，表达式不会自己变）
         #    时区变了也重建：job 上是**建的时候**那个 `timezone`，判定侧却读实时的
@@ -851,7 +873,7 @@ class DeniaDiary(Star):
             if was_running and all(config[key] == previous_config.get(key) for key in ("host", "port")):
                 self._pet_listener_config = config
                 return
-            candidate = PetStateServer(self._pet_snapshot, self._pet_authenticate) if was_running else previous
+            candidate = self._make_pet_server() if was_running else previous
             try:
                 await candidate.start(config["host"], config["port"])
                 if not candidate.status().get("running"):
@@ -869,215 +891,261 @@ class DeniaDiary(Star):
             if previous is not candidate:
                 await previous.stop()
 
-    def _v1_scope(self) -> str | None:
-        """v1 设备通道允许的作用域。
+    # ---- 陪伴内核与 v3 设备 ----------------------------------------------------
 
-        - ``None`` → v1 **已关闭**（隔离开启但没配 legacy 归属：不认领旧设备）；
-        - ``""`` → 不限制（隔离关闭，老行为）；
-        - 其余 → 只有那个显式绑定的 legacy 实例能用。
+    def _make_pet_server(self) -> PetStateServer:
+        """设备监听器：新主线只注册 v3 路由（不注册 v1/v2，不加载旧凭据）。"""
+        wiring = self._companion
+        return PetStateServer(v3_callbacks={
+            "authenticate": wiring.v3_authenticate,
+            "capabilities": wiring.v3_capabilities,
+            "chat": wiring.v3_chat,
+            "query": wiring.v3_query,
+            "cancel": wiring.v3_cancel,
+            "state": wiring.v3_state,
+        })
+
+    def companion_data_root(self):
+        """新系统的专用数据根（空目录起步）：宿主插件数据目录下的 ``companion/``。
+
+        禁止扫描、导入旧目录；旧核心不在此树里，也不在任何运行路径上。
         """
-        if not self._manager.isolation_on:
-            return ""
-        return self._manager.legacy_platform_id or None
+        return self._host_layout.base_dir / "companion"
 
-    def _pet_authenticate(self, credential: str) -> dict | None:
-        host = self._host_settings
-        if not host.enabled or not host.pet_bridge.get("enabled"):
-            return None
-        scope = self._v1_scope()
-        if scope is None:
-            return None  # 隔离开启但没绑 legacy：v1 关闭，不认领旧设备
-        runtime = self._manager.resolve(scope)
-        if runtime is None:
-            return None
-        binding = self._pet_devices.authenticate(credential)
-        if not binding:
-            return None
-        if binding.get("principal_id") not in runtime.settings.love_peers:
-            return None
-        if binding.get("agent_id") != host.pet_bridge.get("agent_id"):
-            return None
-        return {**binding, "scope_id": scope}
+    def companion_status(self) -> dict:
+        """连接页/总览的内核状态面（ready / unavailable + 原因）。"""
+        return self._companion.status()
 
-    def _pet_snapshot(self, binding: dict) -> dict:
-        host = self._host_settings
-        scope = self._v1_scope()
-        if scope is None:
-            raise PermissionError("设备通道未绑定到任何实例，已停止服务")
-        runtime = self._manager.resolve(scope)
-        if runtime is None:
-            raise PermissionError("原有实例归属不可用")
-        if (
-            not host.enabled
-            or not host.pet_bridge.get("enabled")
-            or binding.get("principal_id") not in runtime.settings.love_peers
-            or binding.get("agent_id") != host.pet_bridge.get("agent_id")
-        ):
-            raise PermissionError("设备无权读取当前角色")
-        if scope and str(binding.get("scope_id") or "") != scope:
-            # 客户端改了 scope：拒绝，不拿另一个实例的凭据读别人的数据
-            raise PermissionError("设备无权读取当前角色")
-        return build_pet_snapshot(
-            runtime.life, runtime.state, runtime.settings, binding, datetime.now(runtime.settings.zone())
-        )
+    async def send_plain_text(self, umo: str, text: str) -> bool:
+        """直发一条纯文本（内核主动消息的投递出口）；返回宿主是否确认成功。"""
+        return await StarTools.send_message(umo, MessageChain(chain=[Plain(text)]))
 
-    def _v1_admin_allowed(self) -> bool:
-        bound = self._bound_runtime()
-        return self._v1_scope() is not None and (bound is None or bound.legacy)
-
-    def pet_devices(self) -> dict:
-        if not self._v1_admin_allowed():
-            return {"ok": False, "error": "v1 设备通道仅支持显式绑定的原有实例。"}
-        runtime = self._manager.resolve(self._v1_scope())
-        if runtime is None:
-            return {"ok": False, "error": "原有实例归属不可用。"}
+    async def companion_devices(self) -> dict:
+        """连接页数据面：v3 设备、配对选项（实例的角色与获准主体）与内核状态。"""
+        runtime = self._require_runtime()
         config = self._host_settings.pet_bridge
         listener = dict(self._pet_server.status())
         if not listener.get("running"):
             listener.update(host=config["host"], port=config["port"])
-        listener.update(configured_host=config["host"], configured_port=config["port"],
-                        error=self._pet_listener_error or listener.get("error") or "")
+        listener.update(configured_host=config["host"], configured_port=config["port"], error=self._pet_listener_error or listener.get("error") or "")
         try:
-            devices = self._pet_devices.list_devices()
+            devices = [
+                item for item in self._companion_devices.list_devices()
+                if item.get("scope_id") == runtime.scope
+            ]
         except Exception:
             return {"ok": False, "error": "设备登记文件不可用，已停止配对。请保留原文件并检查。"}
+        wiring = self._companion
+        characters: list[dict] = []
+        characters_error = ""
+        if wiring.active:
+            try:
+                roles = [record_to_dict(item) for item in (await wiring.app.roles.list(runtime.scope))]
+                characters = [
+                    {"character_id": role["character_id"], "display_name": role["display_name"],
+                     "enabled": bool(role["enabled"])}
+                    for role in roles
+                ]
+            except Exception:
+                characters_error = "角色列表读取失败，请检查内核日志。"
+        # 可选主体 = 最亲密名单 ∩ 聊天许可名单（**同一个服务端判定**）：
+        # 名单外的主体签出来的设备也聊不了，选项里就不该出现。
+        subjects = list(runtime.settings.love_peers)
+        if wiring.active:
+            try:
+                allowed = []
+                for subject in subjects:
+                    if await wiring.app.access.allows_chat(runtime.scope, subject):
+                        allowed.append(subject)
+                subjects = allowed
+            except Exception:
+                pass  # 读不到就按原名单显示，签发时还有一道校验
         return {
-            "ok": True, "owners": list(runtime.settings.love_peers),
-            "agent_id": config["agent_id"], "listener": listener, "devices": devices,
+            "ok": True,
+            "scope_id": runtime.scope,
+            "agent_id": config["agent_id"],
+            "listener": listener,
+            "kernel": wiring.status(),
+            "characters": characters,
+            "characters_error": characters_error,
+            "subjects": subjects,
+            "devices": devices,
+            "protocol_version": 3,
         }
 
-    async def pet_device_issue(self, body: dict) -> dict:
-        principal = body.get("principal_id")
-        name = body.get("name")
-        host = self._host_settings
-        scope = self._v1_scope()
-        if scope is None or not self._v1_admin_allowed():
-            return {
-                "ok": False,
-                "error": "多 Bot 隔离已开启但未绑定 legacy 实例，v1 设备通道已关闭。",
-            }
-        if not host.enabled:
-            return {"ok": False, "error": "插件总开关已关闭。"}
-        runtime = self._manager.resolve(scope)
+    def companion_intimate_subjects(self, scope: str) -> list[str]:
+        """本实例的亲密对象名单（权威来源＝设置里的最亲密名单 ``love_peers``）。
+
+        恋爱日记可见性、设备配对资格、主动消息与 owner 判定读的都是这一份；
+        内核里的 ``access.intimate`` 只是它的**镜像**（供 Actor 权限位用），
+        不再是第二个同义名单。
+        """
+        runtime = self._manager.resolve(str(scope or ""))
         if runtime is None:
-            return {"ok": False, "error": "原有实例归属不可用。"}
-        if not isinstance(principal, str) or principal not in runtime.settings.love_peers:
-            return {"ok": False, "error": "只能为已配置的主人配对，请先设置最亲密名单。"}
-        if not isinstance(name, str) or not name.strip() or len(name) > 60:
-            return {"ok": False, "error": "设备名请填写 1 到 60 个字。"}
+            return []
+        return [str(item) for item in (runtime.settings.love_peers or ())]
+
+    async def companion_set_intimate_subjects(self, scope: str, subject_ids) -> dict:
+        """保存亲密对象名单（写进设置里的最亲密名单 ``love_peers``）。
+
+        - 隔离开启 → 按实例覆盖（``per_instance.<scope>.love_peers``）；
+        - 隔离关闭 → 宿主级 ``love_peers``（只有一个实例）。
+
+        保存成功后把同一份名单同步进内核（``access.intimate``），保证
+        "面板看到的名单""恋爱日记的判定""设备配对资格"三者永远是同一份。
+        """
+        cleaned: list[str] = []
+        for item in subject_ids or []:
+            text = str(item).strip()
+            if text and text not in cleaned:
+                cleaned.append(text)
+        scope = str(scope or "").strip()
+        if not scope:
+            return {"ok": False, "error": "缺少实例标识，未做改动。"}
+        if self._manager.isolation_on:
+            if self._manager.resolve(scope) is None:
+                return {"ok": False, "error": "实例归属不可用，未做改动。"}
+            updated = {**copy.deepcopy(dict(self.config)), "love_peers": cleaned}
+            result = await self.apply_scope_settings(scope, updated, applied=["love_peers"])
+        else:
+            async with self._settings_lock:
+                current = copy.deepcopy(dict(self.config))
+                updated = {**current, "love_peers": cleaned}
+                result = await self._apply_settings_unlocked(updated, applied=["love_peers"])
+        if not result.get("ok"):
+            return result
+        await self._sync_companion_intimate(scope, cleaned)
+        return {"ok": True, "scope_id": scope, "intimate": cleaned}
+
+    async def _sync_companion_intimate(self, scope: str, subjects: list[str]) -> None:
+        """把权威名单镜像进内核（Actor 的 intimate 权限位）。失败只记日志。"""
+        wiring = self._companion
+        if not wiring.active:
+            return
         try:
-            result = self._pet_devices.issue(
-                name=name.strip(), principal_id=principal,
-                agent_id=host.pet_bridge["agent_id"], now=self._now(),
+            await wiring.app.access.set_intimate_subjects(scope, subjects)
+        except Exception as error:  # noqa: BLE001 - 镜像失败不阻断名单本身
+            logger.warning(
+                "[%s] 亲密对象名单同步进内核失败（名单本身已保存）：%s", PLUGIN_NAME, error
             )
-            return {**result, "ok": True, "scope_id": scope}
+
+    def companion_default_character(self, scope: str) -> str:
+        """本实例的默认角色 ID（空串＝还没设）。
+
+        映射键就是 **runtime scope**——面板、QQ、角色、设备共用同一把钥匙，
+        单实例模式下是 legacy 桶，多实例模式下是平台实例 ID。
+        """
+        mapping = self._host_settings.companion.get("default_characters") or {}
+        if not isinstance(mapping, dict):
+            return ""
+        return str(mapping.get(str(scope or "")) or "")
+
+    async def companion_set_default_character(self, scope: str, character_id: str) -> dict:
+        """把某个角色设为本实例的默认角色（QQ 接管、主动消息都用它）。
+
+        走**正常设置保存通道**（备份 → 落盘 → 热生效），不直接改内存：
+        这样磁盘配置、面板显示与内核行为永远是同一份。
+        """
+        scope = str(scope or "").strip()
+        character_id = str(character_id or "").strip()
+        if not scope:
+            return {"ok": False, "error": "缺少实例标识，未做改动。"}
+        if not character_id:
+            return {"ok": False, "error": "缺少角色标识，未做改动。"}
+        wiring = self._companion
+        if wiring.active:
+            try:
+                role = await wiring.app.roles.get(scope, character_id)
+            except Exception:
+                return {"ok": False, "error": "角色查询失败，请检查内核日志。"}
+            if role is None:
+                return {"ok": False, "error": "角色不存在，未做改动。"}
+            if not field_of(role, "enabled"):
+                return {"ok": False, "error": "角色已禁用，不能设为默认角色。"}
+        async with self._settings_lock:
+            current = copy.deepcopy(dict(self.config))
+            companion_cfg = dict(current.get("companion") or {})
+            mapping = dict(companion_cfg.get("default_characters") or {})
+            mapping[scope] = character_id
+            companion_cfg["default_characters"] = mapping
+            updated = {**current, "companion": companion_cfg}
+            result = await self._apply_settings_unlocked(
+                updated, applied=["companion.default_characters"]
+            )
+        if not result.get("ok"):
+            return result
+        return {
+            "ok": True,
+            "scope_id": scope,
+            "default_character_id": character_id,
+            "applied": list(result.get("applied") or []),
+            "backup": str(result.get("backup") or ""),
+            "warnings": list(result.get("warnings") or []),
+        }
+
+    async def companion_device_issue(self, body: dict) -> dict:
+        """为已获准主体签发 v3 设备凭据（服务端绑定实例/角色/主体，一次性显示）。"""
+        runtime = self._require_runtime()
+        wiring = self._companion
+        if not self._host_settings.enabled:
+            return {"ok": False, "error": "插件总开关已关闭。"}
+        if not wiring.active:
+            return {"ok": False, "error": f"陪伴内核未就绪，无法配对设备。{wiring.reason}"}
+        character_id = body.get("character_id")
+        subject_id = body.get("subject_id")
+        name = body.get("name")
+        if not isinstance(character_id, str) or not character_id:
+            return {"ok": False, "error": "请选择要绑定的角色。"}
+        if not isinstance(subject_id, str) or not subject_id:
+            return {"ok": False, "error": "请选择获准的对话主体。"}
+        if not isinstance(name, str) or not name.strip() or len(name.strip()) > 60:
+            return {"ok": False, "error": "设备名请填写 1 到 60 个字。"}
+        if subject_id not in set(runtime.settings.love_peers):
+            return {"ok": False, "error": "主体必须在该实例的获准名单（最亲密名单）内。"}
+        # 聊天许可名单：**同一个服务端判定**——名单外的主体不该拿到能聊天的设备。
+        try:
+            allowed = await wiring.app.access.allows_chat(runtime.scope, subject_id)
+        except Exception:
+            return {"ok": False, "error": "聊天许可名单读取失败，请检查内核日志。"}
+        if not allowed:
+            return {"ok": False, "error": "该主体不在本实例的聊天许可名单内，请先在「角色与记忆 → 名单」里加上。"}
+        try:
+            role = await wiring.app.roles.get(runtime.scope, character_id)
+        except Exception:
+            return {"ok": False, "error": "角色查询失败，请检查内核日志。"}
+        if role is None or not field_of(role, "enabled"):
+            return {"ok": False, "error": "角色不存在或已禁用。"}
+        try:
+            result = self._companion_devices.issue(
+                name=name.strip(),
+                binding={
+                    "scope_id": runtime.scope,
+                    "character_id": character_id,
+                    "subject_id": subject_id,
+                },
+                permissions=["chat:write", "turn:read", "state:read"],
+                now=self._now(),
+            )
         except Exception:
             return {"ok": False, "error": "无法签发设备凭据，请检查设备上限与登记文件。"}
+        return {**result, "ok": True, "scope_id": runtime.scope}
 
-    async def pet_device_revoke(self, body: dict) -> dict:
-        if not self._v1_admin_allowed():
-            return {"ok": False, "error": "v1 设备通道仅支持显式绑定的原有实例。"}
+    async def companion_device_revoke(self, body: dict) -> dict:
+        runtime = self._require_runtime()
         device_id = body.get("device_id")
         if not isinstance(device_id, str) or not 1 <= len(device_id) <= 64:
             return {"ok": False, "error": "设备标识无效。"}
         try:
-            changed = self._pet_devices.revoke(device_id)
-            return {"ok": bool(changed), **({} if changed else {"error": "设备不存在或已撤销。"})}
+            owned = any(
+                item["device_id"] == device_id and item.get("scope_id") == runtime.scope
+                for item in self._companion_devices.list_devices()
+            )
         except Exception:
-            return {"ok": False, "error": "撤销未成功，请检查设备登记文件。"}
-
-    def _chat_core_service(self):
-        getter = getattr(self.context, "get_registered_star", None)
-        meta = getter("astrbot_plugin_denia_core") if callable(getter) else None
-        if meta is None or not getattr(meta, "activated", True):
-            return None
-        service = getattr(getattr(meta, "star_cls", None), "chat_service_v2", None)
-        if getattr(service, "protocol_version", None) != 2 or getattr(service, "closed", True):
-            return None
-        return service
-
-    def _pet_v2_binding_active(self, binding):
-        host = self._host_settings
-        if not host.enabled or not host.pet_bridge.get("enabled") or not self._manager.isolation_on:
-            return False
-        if binding.get("agent_id") != host.pet_bridge.get("agent_id") or not self._pet_chat_devices.is_active(binding):
-            return False
-        if self._manager.resolve(binding.get("scope_id")) is None:
-            return False
-        service = self._chat_core_service()
-        if service is None:
-            raise RuntimeError("Core chat service is temporarily unavailable")
-        return bool(service.plugin.manager.isolation_on)
-
-    def _pet_v2_authenticate(self, credential):
-        binding = self._pet_chat_devices.authenticate(credential)
-        if binding is None:
-            return None
-        if not self._pet_v2_binding_active(binding):
-            raise PermissionError("Device binding is no longer active")
-        return binding
-
-    def _pet_v2_capabilities(self, binding):
-        service = self._chat_core_service()
-        if service is None:
-            raise RuntimeError("Core chat service is temporarily unavailable")
-        return service.capabilities(binding)
-
-    async def _pet_v2_chat(self, binding, text, request_id):
-        service = self._chat_core_service()
-        if service is None:
-            raise RuntimeError("Core chat service is temporarily unavailable")
-        return await service.chat(binding, text, request_id, authorize=lambda: self._pet_v2_binding_active(binding))
-
-    async def _pet_v2_query(self, binding, request_id):
-        service = self._chat_core_service()
-        if service is None:
-            raise RuntimeError("Core chat service is temporarily unavailable")
-        return await service.query(binding, request_id, authorize=lambda: self._pet_v2_binding_active(binding))
-
-    def pet_chat_devices(self):
-        if not self._manager.isolation_on:
-            return {"ok": False, "error": "统一聊天需要先开启两个插件的实例隔离，并指定旧数据所属实例。"}
-        runtime = self._require_runtime()
-        service = self._chat_core_service()
-        try:
-            devices = [item for item in self._pet_chat_devices.list_devices() if item["scope_id"] == runtime.scope]
-            subjects = service.subjects(runtime.scope) if service is not None else []
-        except Exception:
-            return {"ok": False, "error": "设备或核心实例归属不可用，请保留原文件并检查配置。"}
-        return {"ok": True, "available": service is not None, "scope_id": runtime.scope,
-                "agent_id": self._host_settings.pet_bridge["agent_id"], "subjects": subjects, "devices": devices,
-                "listener": self._pet_server.status(), "protocol_version": 2}
-
-    async def pet_chat_device_issue(self, body):
-        if not self._manager.isolation_on:
-            return {"ok": False, "error": "请先开启两个插件的实例隔离，再配对统一聊天设备。"}
-        if set(body) - {"scope_id", "name", "subject_id"}:
-            return {"ok": False, "error": "当前设备绑定只接受已有核心用户与设备名称。"}
-        service = self._chat_core_service()
-        if service is None:
-            return {"ok": False, "error": "核心聊天服务未就绪。"}
-        subject, name = body.get("subject_id"), body.get("name")
-        if not isinstance(subject, str) or not subject or not isinstance(name, str) or not 1 <= len(name.strip()) <= 60:
-            return {"ok": False, "error": "请选择已有核心用户，并填写 1 到 60 个字的设备名称。"}
-        try:
-            runtime = self._require_runtime()
-            target = service.describe_target(runtime.scope, subject, self._host_settings.pet_bridge["agent_id"])
-            return self._pet_chat_devices.issue(name, target, ["chat:write", "turn:read"], self._now())
-        except Exception:
-            return {"ok": False, "error": "配对未成功，请检查核心用户、当前预设、真实实例 ID 和设备登记文件。"}
-
-    async def pet_chat_device_revoke(self, body):
-        if not self._manager.isolation_on:
-            return {"ok": False, "error": "当前没有选定隔离实例。"}
-        runtime = self._require_runtime()
-        device_id = body.get("device_id")
-        try:
-            allowed = any(item["device_id"] == device_id and item["scope_id"] == runtime.scope for item in self._pet_chat_devices.list_devices())
-            changed = allowed and self._pet_chat_devices.revoke(device_id)
-            return {"ok": bool(changed), **({} if changed else {"error": "设备不属于当前实例、已撤销或登记文件不可用。"})}
-        except Exception:
-            return {"ok": False, "error": "撤销未成功，请检查设备登记文件。"}
+            return {"ok": False, "error": "设备登记文件不可用，请保留原文件并检查。"}
+        if not owned:
+            return {"ok": False, "error": "设备不属于当前实例、已撤销或登记文件不可用。"}
+        changed = self._companion_devices.revoke(device_id)
+        return {"ok": bool(changed), **({} if changed else {"error": "撤销未成功，请检查设备登记文件。"})}
 
     async def _setup_life_loop(self) -> None:
         """独立的轻量任务；规划不依赖联系人或主动消息，不阻塞插件加载。"""
@@ -1157,7 +1225,30 @@ class DeniaDiary(Star):
         if provider is None or not callable(getattr(provider, "text_chat", None)):
             raise RuntimeError("规划使用的文本模型不可用，请检查提供商设置")
         persona = ""
-        if not settings.life.get("character") and not self._manager.isolation_on:
+        # 生活规划的人设来源：优先她的新角色（内核角色定义），不是云崽/宿主预设。
+        character_id = self._companion.default_character(runtime) if runtime is not None else ""
+        if character_id and self._companion.active:
+            try:
+                role = await self._companion.app.roles.get(runtime.scope, character_id)
+                if role:
+                    persona = "\n".join(
+                        part
+                        for part in (
+                            str(field_of(role, "persona_text") or ""),
+                            str(field_of(role, "style_text") or ""),
+                        )
+                        if part
+                    )[:1200]
+            except Exception as error:  # noqa: BLE001 - 角色读取失败要留痕，不静默丢人设
+                # 静默回落宿主人设＝"新角色的人设没接上"这件事没有任何痕迹；
+                # 这里明确记日志，规划仍继续（不让一次读失败卡掉日程）。
+                logger.warning(
+                    "[%s] 读取角色人设失败，本次规划改用宿主默认人设：%s",
+                    PLUGIN_NAME,
+                    error,
+                )
+                persona = ""
+        if not persona and not settings.life.get("character") and not self._manager.isolation_on:
             manager = getattr(self.context, "persona_manager", None)
             resolve = getattr(manager, "get_default_persona_v3", None)
             if callable(resolve):
@@ -1266,9 +1357,16 @@ class DeniaDiary(Star):
                 await self._wake(umo, str(decision["note"]))
 
     async def _wake(self, umo: str, note: str) -> None:
-        """唤醒她本人：``add_active_job`` 走真 agent 管线，她拿着完整注入 + 上下文包
-        自己组织语言（``payload["session"]`` 是必需项，不给 ``send_message_to_user``
-        根本不会挂上——§0#3/#4）。"""
+        """唤醒她本人。
+
+        陪伴内核就绪：触发理由作为本轮输入交给**她的新角色**生成回复，宿主确认
+        真正发出后才记账（生成成功 ≠ 投递成功）。内核不可用：保持既有 cron 唤醒
+        （``add_active_job`` 走宿主管线，她拿着完整注入 + 上下文包自己组织语言）——
+        那是宿主自身的通道，不是旧核心兜底。
+        """
+        if self._companion.active:
+            await self._wake_via_kernel(umo, note)
+            return
         manager = getattr(self.context, "cron_manager", None)
         if manager is None:
             await self.proactive.reject_pending(umo)
@@ -1296,6 +1394,26 @@ class DeniaDiary(Star):
                     logger.warning("[%s] 未派发留言归还失败：%s", PLUGIN_NAME, release_error)
             await diagnostics.delivery(self.proactive, umo, success=False, now=self._now(), reason="唤醒任务派发失败")
             logger.warning("[%s] 主动唤醒派发失败（配额已扣，轨迹未写）：%s", PLUGIN_NAME, error)
+
+    async def _wake_via_kernel(self, umo: str, note: str) -> None:
+        """内核路径的主动唤醒：生成 → 直发 → 按真实回执记账。"""
+        comment = await self._comment_with_receipt(Session.from_umo(umo))
+        receipt = comment.get("receipt") or ""
+        trigger = note + ("\n" + comment["text"] if comment.get("text") else "")
+        delivered, outcome = await self._companion.deliver_proactive(umo, trigger)
+        if not delivered:
+            await self.proactive.reject_pending(umo)
+            if receipt:
+                try:
+                    await self.comments.release(receipt, now=self._now())
+                except Exception as release_error:
+                    logger.warning("[%s] 未派发留言归还失败：%s", PLUGIN_NAME, release_error)
+            await diagnostics.delivery(self.proactive, umo, success=False, now=self._now(), reason=outcome)
+            logger.warning("[%s] 内核主动投递未成功（%s）→ %s", PLUGIN_NAME, outcome, umo)
+            return
+        await self.proactive.confirm_sent(umo, now=self._now())
+        await diagnostics.delivery(self.proactive, umo, success=True, now=self._now())
+        logger.info("[%s] 主动消息已发出（内核角色生成）→ %s", PLUGIN_NAME, umo)
 
     async def _send_signal(self, umo: str, char: str) -> None:
         """直发心情暗号（复核 #2）：``send_message`` 返回 ``True`` 才算真的发出去了；
@@ -1430,9 +1548,12 @@ class DeniaDiary(Star):
         这是角色自己的虚拟生活。elapsed 只表示时段已过，不能说完成了现实操作。
         不要把查看计划当作与对方聊天的替代。需要改动时先取 date/timezone/revision。
         """
+        return await self._life_today_body(self._session(event))
+
+    async def _life_today_body(self, session: Session) -> str:
         if not self.settings.enabled or not self.settings.life.get("enabled", True):
             return "生活日程已关闭，已有安排保留。"
-        reason = self._scope_denied_reason(self._session(event))
+        reason = self._scope_denied_reason(session)
         if reason:
             return reason
         return json.dumps(self.life_snapshot(), ensure_ascii=False)
@@ -1451,11 +1572,16 @@ class DeniaDiary(Star):
             timezone(string): life_today 返回的时区。
             revision(string): life_today 返回的 revision，不要猜测。
         """
+        return await self._life_replan_body(
+            self._session(event), activities=activities, date=date, timezone=timezone, revision=revision
+        )
+
+    async def _life_replan_body(self, session: Session, *, activities: str = "", date: str = "", timezone: str = "", revision: str = "") -> str:
         try:
             entries = json.loads(activities)
         except (ValueError, TypeError):
             return "活动列表必须是 JSON 数组，请先查看今天的安排。"
-        result = await self.life_action("replace", {"activities": entries, "date": date, "timezone": timezone, "expected_revision": revision}, session=self._session(event))
+        result = await self.life_action("replace", {"activities": entries, "date": date, "timezone": timezone, "expected_revision": revision}, session=session)
         return json.dumps(result, ensure_ascii=False)
 
 
@@ -1474,7 +1600,13 @@ class DeniaDiary(Star):
             timezone(string): life_today 返回的时区。
             revision(string): life_today 返回的 revision。
         """
-        result = await self.life_action("record", {"activity_id": activity_id, "outcome": outcome, "status": status, "date": date, "timezone": timezone, "expected_revision": revision}, session=self._session(event))
+        return await self._life_progress_body(
+            self._session(event), activity_id=activity_id, outcome=outcome, status=status,
+            date=date, timezone=timezone, revision=revision,
+        )
+
+    async def _life_progress_body(self, session: Session, *, activity_id: str = "", outcome: str = "", status: str = "done", date: str = "", timezone: str = "", revision: str = "") -> str:
+        result = await self.life_action("record", {"activity_id": activity_id, "outcome": outcome, "status": status, "date": date, "timezone": timezone, "expected_revision": revision}, session=session)
         return json.dumps(result, ensure_ascii=False)
 
 
@@ -1504,7 +1636,11 @@ Args:
             valence(string): 可选，愉悦度打分 -2~2 的整数（开心为正、难受为负）。
             arousal(string): 可选，激活度打分 -2~2 的整数（精力充沛为正、疲惫为负）。
         """
-        session = self._session(event)
+        return await self._diary_write_body(
+            self._session(event), text=text, mood=mood, date=date, valence=valence, arousal=arousal
+        )
+
+    async def _diary_write_body(self, session: Session, *, text: str = "", mood: str = "", date: str = "", valence: str = "", arousal: str = "") -> str:
         denied = self._scope_denied_reason(session)
         if denied:
             # 范围外整轮不介入（第 7 步）：不写日记、不观察情绪——配置改回范围内即可恢复
@@ -1557,7 +1693,11 @@ Args:
             scope(string): group ＝ 只看群聊，private ＝ 只看私人；不填＝全部。
             book(string): love ＝ 只看恋爱日记，normal ＝ 只看普通日记；不填＝两本都算。
         """
-        session = self._session(event)
+        return await self._diary_read_body(
+            self._session(event), date=date, q=q, tail=tail, all=all, scope=scope, book=book
+        )
+
+    async def _diary_read_body(self, session: Session, *, date: str = "", q: str = "", tail: int = 20, all: bool = False, scope: str = "", book: str = "") -> str:
         if not session.is_private:
             # 与 /看日记 命令同一口径：日记是私事，念出来更是——群里一读全群都听见
             return "日记是私事，群里不翻。想看的话来我的私聊，我翻给你。"
@@ -1587,7 +1727,9 @@ Args:
 Args:
             limit(number): 最多列多少天，默认 7，最多 60。
         """
-        session = self._session(event)
+        return await self._diary_list_body(self._session(event), limit=limit)
+
+    async def _diary_list_body(self, session: Session, *, limit: int = 7) -> str:
         if not session.is_private:
             return "日记是私事，群里不翻。想看的话来我的私聊，我翻给你。"
         result = self.diary.list_days(session, limit=limit, now=self._now())
@@ -1624,8 +1766,13 @@ Args:
             match(string): 正文里的几个字，用来指定哪一段；不填＝最后一段。
             text(string): rewrite 用的新正文（开头那行会自动保留）。
         """
+        return await self._diary_edit_body(
+            self._session(event), action=action, book=book, match=match, text=text
+        )
+
+    async def _diary_edit_body(self, session: Session, *, action: str = "list", book: str = "", match: str = "", text: str = "") -> str:
         result = await self.diary.edit_for(
-            self._session(event),
+            session,
             action=action or "list",
             book=book,
             match=match,
@@ -1675,7 +1822,11 @@ Args:
             about(string): 关于谁（对方的用户 id）。不填 ＝ 眼前这个人。
             due(string): 只在记约定时用：期限（YYYY-MM-DD），没有就空着。
         """
-        session = self._session(event)
+        return await self._note_add_body(
+            self._session(event), kind=kind, text=text, about=about, due=due
+        )
+
+    async def _note_add_body(self, session: Session, *, kind: str = "", text: str = "", about: str = "", due: str = "") -> str:
         denied = self._scope_denied_reason(session)
         if denied:
             return f"这个会话不在启用范围内，我不在这里记。({denied})"
@@ -1702,7 +1853,10 @@ Args:
 Args:
             kind(string): fact ＝ 只看事实；promise ＝ 只看约定；不填 ＝ 都看。
         """
-        result = self.notebook.note_list(self._session(event), kind=kind)
+        return await self._note_list_body(self._session(event), kind=kind)
+
+    async def _note_list_body(self, session: Session, *, kind: str = "") -> str:
+        result = self.notebook.note_list(session, kind=kind)
         if not result.get("ok"):
             return str(result.get("error") or "翻不了")
         if result["scope"] == "group":
@@ -1746,8 +1900,11 @@ Args:
 Args:
             note_id(string): 条目 id（note_list 里每条方括号里那串）。
         """
+        return await self._note_complete_body(self._session(event), note_id=note_id)
+
+    async def _note_complete_body(self, session: Session, *, note_id: str = "") -> str:
         result = await self.notebook.note_complete(
-            self._session(event), note_id, now=self._now()
+            session, note_id, now=self._now()
         )
         if not result.get("ok"):
             return str(result.get("error") or "没销成")
@@ -1762,8 +1919,11 @@ Args:
 Args:
             note_id(string): 条目 id（note_list 里每条方括号里那串）。
         """
+        return await self._note_forget_body(self._session(event), note_id=note_id)
+
+    async def _note_forget_body(self, session: Session, *, note_id: str = "") -> str:
         result = await self.notebook.note_forget(
-            self._session(event), note_id, now=self._now()
+            session, note_id, now=self._now()
         )
         if not result.get("ok"):
             return str(result.get("error") or "没删成")
@@ -1789,7 +1949,11 @@ Args:
             valence(string): 可选，愉悦度 -2~2 的整数；不填＝不动坐标。
             arousal(string): 可选，激活度 -2~2 的整数；不填＝不动坐标。
         """
-        session = self._session(event)
+        return await self._mood_report_body(
+            self._session(event), word=word, valence=valence, arousal=arousal
+        )
+
+    async def _mood_report_body(self, session: Session, *, word: str = "", valence: str = "", arousal: str = "") -> str:
         denied = self._scope_denied_reason(session)
         if denied:
             return f"这个会话不在启用范围内，我不在这里记。({denied})"
@@ -1815,7 +1979,9 @@ Args:
 
 ⚠️ 记录来自他跟你道早晚安——记不到的就说没有，**别编**。作息是私事，只在**私聊**里翻得动，群里不念。
         """
-        session = self._session(event)
+        return await self._sleep_check_body(self._session(event))
+
+    async def _sleep_check_body(self, session: Session) -> str:
         if not session.is_private:
             return "作息是私事，群里不翻。想看的话来我的私聊，我翻给你。"
         result = self.greeting.report(session.person_id(), now=self._now())
@@ -2072,6 +2238,8 @@ Args:
         """
         if req is None:
             return
+        if _has_companion_turn(event):
+            return  # 内核已接管本轮：旧日记钩子整轮退出，不重复 prepare、不重复记账
         try:
             await self.integration_service_v1.inject_request(event, req)
         except Exception as error:
@@ -2080,7 +2248,7 @@ Args:
     async def _prepare_diary_turn(self, event, *, query_text=None, req=None) -> dict:
         """Prepare one event once, shared by the host hook and core takeover."""
         session = self._session(event)
-        if self._scope_denied_reason(session) or _has_cron_extra(event):
+        if self._scope_denied_reason(session) or _has_cron_extra(event) or _has_companion_turn(event):
             return {}  # 主动轮素材已在 cron note，不当作新用户互动再次计数。
             # 联系人表会替她"记住"一个她根本不该工作的会话
         await self._transcribe_incoming(event, req=req)
@@ -2130,6 +2298,33 @@ Args:
             text += comment + "\n"
         return text
 
+    # ---- 内核轮（context_source 视角）：Session 直接进来，不经过平台事件 ----
+
+    async def prepare_session_turn(self, session: Session, *, query_text: str = "") -> dict:
+        """陪伴内核轮的素材准备（与事件路径同一份记账：互动、联系、问候、留言）。
+
+        与 ``_prepare_diary_turn`` 的差别：没有平台事件——语音收听、cron 判定不适用；
+        问候槽位以 ``session.umo`` 记账（设备轮没有 umo，槽位记账为无害 no-op，
+        QQ 侧的早晚安防重不受影响）。
+        """
+        message = str(query_text or "")
+        await self.affinity.touch(
+            session, kind="private" if session.is_private else "mention", now=self._now()
+        )
+        await self.proactive.note_contact(session)
+        greeted = await self.greeting.observe(session, text=message, now=self._now())
+        if greeted.get("ok"):
+            await self.proactive.mark_slot_today(
+                session.umo,
+                "morning" if greeted.get("kind") == "morning" else "goodnight",
+                now=self._now(),
+            )
+        comment = await self._comment_context(session)
+        return {"session": session, "message": message, "comment": comment}
+
+    def render_session_context(self, prepared) -> str:
+        """内核轮的获准上下文渲染（与 QQ 钩子同一份 compose，同一预算）。"""
+        return self._render_diary_text(prepared)
 
     async def _comment_context(self, session: Session) -> str:
         return (await self._comment_with_receipt(session)).get("text") or ""
@@ -2453,6 +2648,23 @@ Args:
         )
         await self._wake(umo, str(chat.get("note") or ""))
 
+    # ---- 陪伴内核：事件转发入口 -------------------------------------------------
+
+    if _ALL_EVENT_TYPE is not None:
+
+        @filter.event_message_type(_ALL_EVENT_TYPE)
+        async def relay_companion_event(self, event: AstrMessageEvent, *args, **kwargs):
+            """内核事件转发入口（《并行接口约定》第四节）。
+
+            main 只注册并转发：接管判定、``denia_companion_turn_id`` 标记、抑制宿主
+            默认回复全部在内核的 ``qq.handle_event`` 里；未接管的事件正常交还宿主。
+            内核未就绪时 ``relay_event`` 直接返回——不接管、不拒绝、不兜底。
+            """
+            try:
+                async for result in self._companion.relay_event(event):
+                    yield result
+            except Exception as error:  # noqa: BLE001 - 转发失败不能带崩宿主消息管线
+                logger.warning("[%s] 内核事件转发失败（已忽略）：%s", PLUGIN_NAME, type(error).__name__)
 
     async def _social_observe_body(self, event: AstrMessageEvent) -> None:
         session = self._session(event)
@@ -2826,6 +3038,16 @@ def _has_cron_extra(event: object) -> bool:
     """事件是否带宿主的 ``cron_job`` extra（主动唤醒的合成事件）。"""
     getter = getattr(event, "get_extra", None)
     return bool(getter("cron_job")) if callable(getter) else False
+
+
+def _has_companion_turn(event: object) -> bool:
+    """事件是否带内核的 ``denia_companion_turn_id`` extra（本轮已被新角色接管）。
+
+    旧日记钩子看到它就整轮退出：不重复 prepare、不重复记账、不再回复——
+    同一回合只允许一个权威写入者。
+    """
+    getter = getattr(event, "get_extra", None)
+    return bool(getter(COMPANION_TURN_EXTRA)) if callable(getter) else False
 
 
 def _parse_coord(value: object) -> int | None:

@@ -1,11 +1,12 @@
 name: astrbot_plugin_denia_diary
-display_name: 情绪日记
-short_desc: 日记与主动消息插件：让 bot 写日记、记日程、记好感
-desc: 日记和主动消息插件，可让 bot 写日记并记录日程、好感之类的。
+display_name: 达妮娅陪伴
+short_desc: 达妮娅陪伴：一个安装入口，日记、小本本、生活、记忆与陪伴聊天共用一个 WebUI
+desc: 集成陪伴插件：原生角色人设与聊天内核（QQ / 桌宠设备同会话），她写日记、记约定、
+  安排日程、报心情、道早晚安，也会主动找你说话。
   数据全部落在可读的文件里（日记一行一段 JSON，记事本就能看），核心逻辑可离线测试；
-  自带 WebUI 观察面板（总览 / 今天 / 日记 / 小本本 / 熟悉度 / 曲线与主动 / 数据 / 设置），
-  面板标题和首页立绘都可以自己改。
-version: 1.12.2
+  自带 WebUI 面板（总览 / 角色与记忆 / 日记与生活 / 连接 / 设置，次要诊断在高级区），
+  面板标题和首页立绘都可以自己改。从空数据与新人设开始，不迁移、不读取旧核心或旧预设。
+version: 2.0.0
 author: "xiaoxi2760"
 repo: https://github.com/xiaoxi2760/astrbot_plugin_denia_diary
 astrbot_version: ">=4.24.2"

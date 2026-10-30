@@ -681,7 +681,7 @@ class TestSectionsTree(unittest.TestCase):
     def test_real_schema_fully_covered(self) -> None:
         """当前 schema：4 个大类、11 个分组（= 顶层键），组内 keys 与 fields 对得上。"""
         payload = webui_settings.sections_payload(SCHEMA)
-        self.assertEqual([s["key"] for s in payload["sections"]], ["basic", "content", "life", "proactive", "outbound"])
+        self.assertEqual([s["key"] for s in payload["sections"]], ["basic", "content", "life", "proactive", "companion", "outbound"])
         self.assertEqual([g["name"] for g in payload["groups"]], [name for name, _ in webui_settings.CONFIG_GROUPS])
         self.assertEqual(len(payload["groups"]), len(SCHEMA), "分组数 = schema 顶层键数")
         _, fields = webui_settings.describe_schema(SCHEMA)
@@ -866,8 +866,8 @@ class TestSettingsResetAndErrors(TestSettingsHandlers):
         self.assertEqual([spec[2] for spec in reset_routes], [("POST",)])
         self.assertEqual([spec[1] for spec in reset_routes], ["settings_reset"])
         self.assertEqual(
-            len(self.routes.ROUTES), 49,
-            "既有42条 + 实例列表、按实例图片上传和核心管理两条",
+            len(self.routes.ROUTES), 56,
+            "既有42条 + 实例列表、按实例图片上传 + 陪伴内核与 v3 设备六条 + 名单两条 + 默认角色一条（旧核心/v1/v2 设备已退场）",
         )
 
     def test_get_carries_sections_and_problems(self) -> None:
@@ -875,7 +875,7 @@ class TestSettingsResetAndErrors(TestSettingsHandlers):
         self.assertIn("sections", data)
         self.assertIn("problems", data)
         self.assertEqual(data["problems"], [], "当前 schema 与代码是对齐的")
-        self.assertEqual(len(data["sections"]["sections"]), 5)
+        self.assertEqual(len(data["sections"]["sections"]), 6)
 
     def test_post_mixed_errors_are_listed_per_field(self) -> None:
         response = self.call(

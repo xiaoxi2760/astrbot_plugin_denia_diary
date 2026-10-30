@@ -1468,3 +1468,21 @@ html[data-theme] {
 .core-section .btn { padding: 7px 12px; font-size: 13px; margin: 4px; }
 .core-memory { padding: .75rem 0; border-bottom: 1px solid var(--line); }
 .core-history { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
+
+/* ---- 五区导航：高级区分隔 + 子页签（角色与记忆 / 日记与生活 / 连接） ---- */
+.tab-group {
+  margin: .55rem .35rem .15rem;
+  font-size: 11px;
+  letter-spacing: .12em;
+  color: var(--fg-faint);
+  border-top: 1px dashed var(--line);
+  padding-top: .45rem;
+}
+.tab.tab-advanced { font-size: 13px; padding: 7px 10px; }
+.subtabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: .8rem; }
+.subtab {
+  border: 1px solid var(--line); background: var(--bg); color: var(--fg);
+  border-radius: 999px; padding: 5px 14px; font: inherit; font-size: 13px; cursor: pointer;
+}
+.subtab.active { background: var(--accent-soft); border-color: var(--accent-line); color: var(--accent); font-weight: 600; }
+.mem-list .row { border-bottom: 1px solid var(--line); }

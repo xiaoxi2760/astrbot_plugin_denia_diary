@@ -355,6 +355,7 @@ CONFIG_GROUPS: tuple[tuple[str, str], ...] = (
     ("greeting", "早晚安（问候识别与记录）"),
     ("voice", "语音（主动消息开口说）"),
     ("pet_bridge", "桌宠状态同步（设备只读连接）"),
+    ("companion", "陪伴聊天内核（角色与对话）"),
     ("bot_isolation", "多 Bot 隔离（按实例分目录）"),
     ("per_instance", "按实例覆盖（业务字段白名单）"),
     ("outbound", "出站文本清洗"),
@@ -388,6 +389,12 @@ CONFIG_SECTIONS: tuple[dict[str, Any], ...] = (
         "label": "主动消息",
         "description": "她的状态（情绪 / 作息）、主动消息的频率与冷却、群社交（登记 / 话题 / bot 短聊）、早晚安的问候记录、语音出口",
         "groups": ("state", "proactive", "social", "greeting", "voice"),
+    },
+    {
+        "key": "companion",
+        "label": "陪伴内核",
+        "description": "她的新角色聊天：启用开关、模型、各实例默认角色与回合边界",
+        "groups": ("companion",),
     },
     {
         "key": "outbound",

@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "companion-v3/capabilities.schema.json",
+  "title": "GET /api/pet/v3/capabilities 成功响应",
+  "type": "object",
+  "required": ["protocol_version", "ok", "device_id", "agent_id", "character_id", "scope_id", "capabilities"],
+  "properties": {
+    "protocol_version": {"const": 3},
+    "ok": {"const": true},
+    "device_id": {"type": "string", "pattern": "^dv3_[0-9a-f]{32}$"},
+    "agent_id": {"type": "string", "minLength": 1, "maxLength": 64},
+    "character_id": {"type": "string", "minLength": 1, "maxLength": 128},
+    "scope_id": {"type": "string", "minLength": 1, "maxLength": 256},
+    "capabilities": {
+      "type": "object",
+      "required": ["chat", "turn_query", "state", "voice", "streaming", "media"],
+      "properties": {
+        "chat": {"type": "boolean"},
+        "turn_query": {"type": "boolean"},
+        "state": {"type": "boolean"},
+        "voice": {"type": "boolean", "const": false},
+        "streaming": {"type": "boolean", "const": false},
+        "media": {"type": "boolean", "const": false}
+      },
+      "additionalProperties": true
+    }
+  },
+  "additionalProperties": true
+}

@@ -41,6 +41,7 @@ error_response``。这里做两层事：
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 try:  # 包内 / 顶层上下文都行（同一个 logger 模块，见 core/_log.py 的降级说明）
@@ -48,7 +49,14 @@ try:  # 包内 / 顶层上下文都行（同一个 logger 模块，见 core/_log
 except ImportError:  # pragma: no cover - 顶层上下文（离线单测）
     from core._log import logger  # type: ignore[no-redef]
 
+# 离线单测开关（test/support.py 统一设置）：机器上装了 astrbot 不代表有活着的
+# Dashboard——离线测试要的仍是桩形状（``{"_stub": ...}``），不是 starlette 响应。
+# 只有显式要验"真宿主调用姿势"的测试（test_web_api_contract）会临时清掉它。
+_FORCE_OFFLINE = os.environ.get("DIARY_WEB_OFFLINE", "").strip() == "1"
+
 try:  # pragma: no cover - 取决于运行环境有没有 astrbot
+    if _FORCE_OFFLINE:
+        raise ImportError("DIARY_WEB_OFFLINE=1: forced offline stubs for tests")
     from astrbot.api.web import json_response, request
     from astrbot.api.web import error_response as _host_error_response
 

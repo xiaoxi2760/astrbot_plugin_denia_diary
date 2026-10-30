@@ -25,17 +25,25 @@ _BEARER_RE = re.compile(r"^Bearer ([A-Za-z0-9._~-]{1,512})$", re.IGNORECASE)
 
 
 class PetStateServer:
-    """Manage a dedicated aiohttp listener without importing aiohttp until start()."""
+    """Manage a dedicated aiohttp listener without importing aiohttp until start().
+
+    路由按需注册：传了 ``snapshot_callback`` 才有 v1 状态快照，传了 ``v2_callbacks``
+    才有 v2 聊天，传了 ``v3_callbacks`` 才有 v3（陪伴设备协议）。新主线只注册 v3；
+    v1/v2 路径保留仅为既有测试与旧部署参考，不进入新运行包的活跃注册。
+    """
 
     def __init__(
         self,
-        snapshot_callback: Callable[..., Any],
-        authenticate_callback: Callable[[str], Any],
-        *, v2_callbacks: dict | None = None,
+        snapshot_callback: Callable[..., Any] | None = None,
+        authenticate_callback: Callable[[str], Any] | None = None,
+        *,
+        v2_callbacks: dict | None = None,
+        v3_callbacks: dict | None = None,
     ) -> None:
         self._snapshot_callback = snapshot_callback
         self._authenticate_callback = authenticate_callback
         self._v2_callbacks = dict(v2_callbacks) if v2_callbacks else None
+        self._v3_callbacks = dict(v3_callbacks) if v3_callbacks else None
         self._runner: Any = None
         self._site: Any = None
         self._host: str | None = None
@@ -56,10 +64,14 @@ class PetStateServer:
                 from aiohttp import web
 
                 app = web.Application(client_max_size=32768)
-                app.router.add_route("*", _PATH, self._handle)
+                if self._snapshot_callback is not None:
+                    app.router.add_route("*", _PATH, self._handle)
                 if self._v2_callbacks:
                     from .chat_http import PetChatHTTP
                     PetChatHTTP(self, self._v2_callbacks).register(app)
+                if self._v3_callbacks:
+                    from .v3_http import V3CompanionHTTP
+                    V3CompanionHTTP(self, self._v3_callbacks).register(app)
                 app.router.add_route("*", "/{tail:.*}", self._not_found)
                 runner = web.AppRunner(app, access_log=None)
                 await runner.setup()

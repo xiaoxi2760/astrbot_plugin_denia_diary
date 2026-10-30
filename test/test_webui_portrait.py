@@ -367,8 +367,8 @@ class TestPortraitHandlers(TmpDirCase):
         )
         self.assertEqual([spec[2] for spec in portrait_routes], [("GET",), ("POST",), ("POST",), ("POST",), ("POST",)])
         self.assertEqual(
-            len(routes.ROUTES), 49,
-            "既有42条 + 实例列表、按实例图片上传和核心管理两条",
+            len(routes.ROUTES), 56,
+            "既有42条 + 实例列表、按实例图片上传 + 陪伴内核与 v3 设备六条 + 名单两条 + 默认角色一条（旧核心/v1/v2 设备已退场）",
         )
 
 

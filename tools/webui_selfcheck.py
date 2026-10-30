@@ -65,6 +65,25 @@ NEW_FILES = (
     "pages/diary/views/settings.js",
     "pages/diary/views/data.js",
     "pages/diary/views/imagery.js",
+    "pages/diary/views/roles.js",
+    "pages/diary/views/journal.js",
+    "pages/diary/views/connection.js",
+    "contracts/companion-v3/README.md",
+    "contracts/companion-v3/capabilities.schema.json",
+    "contracts/companion-v3/turn.schema.json",
+    "contracts/companion-v3/error.schema.json",
+    "core/pet_state/v3_devices.py",
+    "pet_bridge/v3_http.py",
+    "integration/companion.py",
+    "integration/companion_sources.py",
+    "integration/companion_tools.py",
+    "test/support_companion_app.py",
+    "test/test_companion_integration_wiring.py",
+    "test/test_companion_integration_sources.py",
+    "test/test_companion_http_v3.py",
+    "test/frontend/test_roles_view.cjs",
+    "test/frontend/test_connection_view.cjs",
+    "test/frontend/test_journal_view.cjs",
     "core/imagery/__init__.py",
     "core/imagery/api.py",
     "core/imagery/cache.py",
@@ -260,7 +279,7 @@ def main() -> int:
 
     for name in ("app.js", "ui.js", "style.css", "preview-bridge.js"):
         check((PAGE_DIR / name).is_file(), f"页面目录里少文件：{name}")
-    for view in ("overview", "life", "imagery", "diary", "notebook", "affinity", "proactive", "settings"):
+    for view in ("overview", "roles", "journal", "connection", "life", "imagery", "diary", "notebook", "affinity", "proactive", "settings"):
         check((PAGE_DIR / "views" / f"{view}.js").is_file(), f"少了视图：views/{view}.js")
     for name in re.findall(r'src="\./views/([^"]+)"', html):
         check((PAGE_DIR / "views" / name.split("?")[0]).is_file(), f"index.html 引的视图不存在：{name}")

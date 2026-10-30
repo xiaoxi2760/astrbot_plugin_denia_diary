@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "companion-v3/turn.schema.json",
+  "title": "chat 与 turns 的回合投影（TurnResult 同形）",
+  "type": "object",
+  "required": ["protocol_version", "ok", "request_id", "turn_id", "status", "character_id", "conversation_id", "validated_reply", "degraded"],
+  "properties": {
+    "protocol_version": {"const": 3},
+    "ok": {"type": "boolean"},
+    "device_id": {"type": "string", "pattern": "^dv3_[0-9a-f]{32}$"},
+    "request_id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{8,80}$"},
+    "turn_id": {"type": "string", "minLength": 1, "maxLength": 128},
+    "status": {"enum": ["accepted", "running", "completed", "failed", "uncertain"]},
+    "character_id": {"type": "string", "minLength": 1, "maxLength": 128},
+    "conversation_id": {"type": "string", "minLength": 1, "maxLength": 256},
+    "validated_reply": {"type": "string"},
+    "validation": {"type": "string"},
+    "degraded": {"type": "boolean"},
+    "error_code": {"type": "string", "maxLength": 64}
+  },
+  "additionalProperties": false,
+  "notes": "status 为 accepted/running 时 validated_reply 必须是空字符串；completed 时 validated_reply 非空。failed/uncertain 走 HTTP 409 且 ok=false。"
+}

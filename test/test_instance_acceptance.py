@@ -108,17 +108,36 @@ class InstanceAcceptance(PluginCase):
             await plugin.terminate()
         asyncio.run(run())
 
-    def test_v1_device_cannot_read_or_issue_for_official(self):
+    def test_v3_device_binding_cannot_cross_scopes(self):
+        """v3 凭据由服务端绑定固定实例；改绑动的 dict 一律失效，撤销也不能跨实例。"""
         async def run():
+            from datetime import datetime, timezone as tz
             plugin = self.plugin(love_peers=["same-person"], pet_bridge={"enabled": True})
-            issued = await plugin.pet_device_issue({"name": "synthetic", "principal_id": "same-person"})
-            self.assertTrue(issued["ok"], issued)
-            binding = plugin._pet_authenticate(issued["credential"])
-            self.assertIsNotNone(binding)
+            issued = plugin._companion_devices.issue(
+                name="synthetic",
+                binding={"scope_id": "personal", "character_id": "char_x", "subject_id": "same-person"},
+                permissions=["chat:write", "turn:read", "state:read"],
+                now=datetime.now(tz.utc),
+            )
+            binding = await plugin._companion.v3_authenticate(issued["credential"])
+            self.assertEqual(binding["scope_id"], "personal")
+            # 手改绑定的 scope：与台账不一致 → 绑定失效（fail closed）
+            tampered = dict(binding, scope_id="official")
+            self.assertFalse(await plugin._companion._binding_active(tampered))
             self.runtime(plugin, "official")
-            modified = dict(binding, scope_id="official")
-            with self.assertRaises(PermissionError):
-                plugin._pet_snapshot(modified)
+            # 管理入口需要内核就绪：official 视角签发被明确拒绝
+            with plugin._bind_runtime(plugin.resolve_runtime("official")):
+                result = await plugin.companion_device_issue(
+                    {"name": "synthetic", "character_id": "char_x", "subject_id": "same-person"})
+            self.assertFalse(result["ok"])
+            self.assertIn("陪伴内核未就绪", result["error"])
+            # personal 的设备不能从 official 视角撤销
+            with plugin._bind_runtime(plugin.resolve_runtime("official")):
+                revoke = await plugin.companion_device_revoke({"device_id": issued["device_id"]})
+            self.assertFalse(revoke["ok"])
+            with plugin._bind_runtime(plugin.resolve_runtime("personal")):
+                revoke = await plugin.companion_device_revoke({"device_id": issued["device_id"]})
+            self.assertTrue(revoke["ok"])
             await plugin.terminate()
         asyncio.run(run())
 

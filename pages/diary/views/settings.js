@@ -28,8 +28,6 @@
   "use strict";
 
   global.createSettingsView = function createSettingsView(ctx) {
-    var petDevices = global.DiaryViews && global.DiaryViews.PetDevices
-      ? global.DiaryViews.PetDevices(ctx) : null;
     var holder = null;
     var schema = null;       /* GET settings 的响应 */
     var baseline = null;     /* path → 已保存的值。**只读基线**，永远拿它比对"改过没有" */
@@ -756,12 +754,7 @@
       /* ---- 分组 ---- */
       (schema.groups || []).forEach(function (node) { holder.appendChild(renderGroup(node)); });
 
-      /* 桌宠状态同步设备管理独立于配置草稿；设置重画时复用同一组件实例，
-         避免保存其他设置时丢掉刚签发的一次性凭据。 */
-      var petDeviceHost = UI.h("div", { class: "pet-device-mount" });
-      holder.appendChild(petDeviceHost);
-      if (petDevices) petDevices.mount(petDeviceHost);
-      else petDeviceHost.appendChild(UI.h("div", { class: "card panel", text: "桌宠设备管理组件未加载。请刷新面板后重试。" }));
+      /* 设备配对在「连接」页（v3 凭据）；设置页不再内嵌设备管理组件。 */
 
       /* ---- 语音能力卡（F4）：只显示查证过的事实，不参与设置保存 ---- */
       var voiceCard = UI.h("div", { class: "card panel", id: "voice-capability" }, [
@@ -1064,7 +1057,6 @@
       schema = await ctx.apiGet("settings", {});
       baseline = clone(schema.values);
       render();
-      if (petDevices) await petDevices.refresh();
     }
 
     return {
@@ -1076,7 +1068,6 @@
       },
       unmount: function () {
         disarmReset();
-        if (petDevices) petDevices.unmount();
         holder = null;
       },
     };

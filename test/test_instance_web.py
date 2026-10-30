@@ -78,11 +78,20 @@ class InstanceWeb(PluginCase):
                 response = await self.call(plugin, "diary_content", scope)
                 self.assertIn(own, str(response))
                 self.assertNotIn(other, str(response))
-            result = await self.call(plugin, "pet_devices", "official")
-            self.assertEqual(result["status"], 400)
+            # v3 设备管理是按实例隔离的：设备清单只属于当前选中的实例
+            result = await self.call(plugin, "companion_devices", "official")
+            self.assertEqual(result["status"], 200)
+            self.assertEqual(result["data"]["scope_id"], "official")
+            self.assertEqual(result["data"]["devices"], [])
             with plugin._bind_runtime(plugin.resolve_runtime("official")):
-                self.assertFalse(plugin.pet_devices()["ok"])
-                self.assertFalse((await plugin.pet_device_issue({"name": "synthetic", "principal_id": "x"}))["ok"])
+                listing = await plugin.companion_devices()
+                self.assertTrue(listing["ok"])
+                self.assertEqual(listing["scope_id"], "official")
+                # 内核未就绪：管理入口明确拒绝，不出现假的可用状态
+                issued = await plugin.companion_device_issue(
+                    {"name": "synthetic", "character_id": "char_x", "subject_id": "x"})
+                self.assertFalse(issued["ok"])
+                self.assertIn("陪伴内核未就绪", issued["error"])
             self.assertIsNone(plugin._bound_runtime())
         asyncio.run(run())
 

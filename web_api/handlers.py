@@ -30,6 +30,7 @@ try:  # 包内上下文（AstrBot 加载插件 / 测试用 plugin_under_test 别
     from ..core import webui_portrait
     from ..core import webui_settings
     from ..core._log import logger
+    from ..core.companion.actors_policy import MODE_ALLOW_LIST, MODE_UNCONFIGURED
     from ..core.diary import card as card_mod
     from ..core.diary import card_cache
     from ..core.diary import format as fmt
@@ -39,12 +40,28 @@ except ImportError:  # 顶层上下文（离线单测直接把插件目录放进
     from core import webui_portrait  # type: ignore[no-redef]
     from core import webui_settings  # type: ignore[no-redef]
     from core._log import logger  # type: ignore[no-redef]
+    from core.companion.actors_policy import (  # type: ignore[no-redef]
+        MODE_ALLOW_LIST,
+        MODE_UNCONFIGURED,
+    )
     from core.diary import card as card_mod  # type: ignore[no-redef]
     from core.diary import card_cache  # type: ignore[no-redef]
     from core.diary import format as fmt  # type: ignore[no-redef]
     from core.session import Session  # type: ignore[no-redef]
 
 from ._web import error_response, json_response, request
+
+
+def _companion_records(items):
+    """内核记录（dict 或带 to_dict 的 dataclass）→ dict 列表。"""
+    return [
+        dict(item if isinstance(item, dict) else item.to_dict())
+        for item in (items or [])
+    ]
+
+
+def _companion_record(item):
+    return dict(item if isinstance(item, dict) else item.to_dict())
 
 MAX_TAIL = 200
 """单次最多回多少条日记正文（防止一口气把整本塞进 iframe）。"""
@@ -54,16 +71,18 @@ MAX_AFFINITY_LIMIT = 200
 MAX_LOG_LIMIT = 500
 _request_runtime: ContextVar[Any] = ContextVar("diary_web_runtime", default=None)
 _POST_HANDLERS = {
-    "pet_chat_device_issue", "pet_chat_device_revoke",
-    "core_action",
+    "companion_role_create", "companion_role_update",
+    "companion_memory_create", "companion_memory_update",
+    "companion_memory_archive", "companion_memory_restore",
+    "companion_device_issue", "companion_device_revoke",
+    "companion_access_save", "companion_default_character_set",
     "life_generate", "life_replace", "life_record", "diary_comment_save",
     "diary_comment_publish", "diary_comment_withdraw", "diary_comment_delete",
     "diary_rewrite", "diary_delete", "diary_restore", "notebook_complete", "notebook_delete",
-    "social_group", "social_participant", "social_preview", "pet_device_issue", "pet_device_revoke",
+    "social_group", "social_participant", "social_preview",
     "settings_post", "settings_reset", "portrait_upload", "portrait_upload_data",
     "portrait_select", "portrait_delete", "imagery_generate",
 }
-
 
 def _manager_of(deps: Any) -> Any:
     return getattr(deps, "manager", None) or getattr(deps, "_manager", None)
@@ -140,8 +159,6 @@ def _scoped_handler(deps: Any, name: str, handler: Callable[..., Any]) -> Callab
         runtime = deps.resolve_runtime(scope)
         if runtime is None:
             return error_response("实例归属不可用，请保留数据并检查配置", 400)
-        if manager.isolation_on and name.startswith("pet_device") and not runtime.legacy:
-            return error_response("现有 v1 桌宠设备仅绑定原有实例", 400)
         binding = _request_runtime.set((deps, runtime))
         try:
             binder = getattr(deps, "bind_runtime", None) or getattr(deps, "_bind_runtime")
@@ -155,11 +172,21 @@ def _scoped_handler(deps: Any, name: str, handler: Callable[..., Any]) -> Callab
 def build_handlers(deps: Any) -> dict[str, Callable[..., Any]]:
     """按 ``routes.ROUTES`` 的 handler 名产出闭包。``deps`` 就是插件实例。"""
     handlers = {
-        "pet_chat_devices": _make_pet_chat_devices(deps),
-        "pet_chat_device_issue": _make_pet_chat_devices(deps, "issue"),
-        "pet_chat_device_revoke": _make_pet_chat_devices(deps, "revoke"),
-        "core_snapshot": _make_core_admin(deps),
-        "core_action": _make_core_admin(deps, mutation=True),
+        "companion_status": _make_companion_status(deps),
+        "companion_roles": _make_companion_roles(deps),
+        "companion_role_create": _make_companion_roles(deps, "create"),
+        "companion_role_update": _make_companion_roles(deps, "update"),
+        "companion_memories": _make_companion_memories(deps),
+        "companion_memory_create": _make_companion_memories(deps, "create"),
+        "companion_memory_update": _make_companion_memories(deps, "update"),
+        "companion_memory_archive": _make_companion_memories(deps, "archive"),
+        "companion_memory_restore": _make_companion_memories(deps, "restore"),
+        "companion_devices": _make_companion_devices(deps),
+        "companion_device_issue": _make_companion_devices(deps, "issue"),
+        "companion_device_revoke": _make_companion_devices(deps, "revoke"),
+        "companion_access": _make_companion_access(deps),
+        "companion_access_save": _make_companion_access(deps, "save"),
+        "companion_default_character_set": _make_companion_default_character(deps, "set"),
         "status": _make_status(deps),
         "life": _make_life(deps),
         "life_generate": _make_life(deps, "generate"),
@@ -189,9 +216,6 @@ def build_handlers(deps: Any) -> dict[str, Callable[..., Any]]:
         "social_participant": _make_social_participant(deps),
         "social_preview": _make_social_preview(deps),
         "voice_status": _make_voice_status(deps),
-        "pet_devices": _make_pet_devices(deps),
-        "pet_device_issue": _make_pet_devices(deps, "issue"),
-        "pet_device_revoke": _make_pet_devices(deps, "revoke"),
         "settings_get": _make_settings_get(deps),
         "settings_post": _make_settings_post(deps),
         "settings_reset": _make_settings_reset(deps),
@@ -218,41 +242,329 @@ def build_handlers(deps: Any) -> dict[str, Callable[..., Any]]:
     return handlers
 
 
-def _make_pet_chat_devices(deps: Any, action: str = "") -> Callable[..., Any]:
+# ---- 陪伴内核管理（角色 / 记忆 / v3 设备） --------------------------------------
+#
+# 只经内核公共方法（A 的 roles/actors/memories）与对应的日记服务；handler 不直写
+# 内核存储。管理调用一律走宿主 Dashboard 鉴权；设备凭据不能访问这里。
+
+
+def _companion_error_response(error: Exception) -> Any:
+    """契约形状的 ``code`` → HTTP 状态映射；不是契约错误返回 None（调用方兜底）。
+
+    状态码按仓规写成字面量（test_web_api_contract 的静态对账要求）。"""
+    code = str(getattr(error, "code", "") or "")
+    message = str(error)[:300]
+    if code == "invalid_request":
+        return error_response(message, 400, endpoint="companion")
+    if code == "not_found":
+        return error_response(message, 404, endpoint="companion")
+    if code == "forbidden":
+        return error_response(message, 403, endpoint="companion")
+    if code in ("conflict", "uncertain"):
+        return error_response(message, 409, endpoint="companion")
+    if code == "unavailable":
+        return error_response(message, 503, endpoint="companion")
+    return None
+
+
+def _companion_wiring_or_error(deps: Any) -> tuple[Any, Any]:
+    wiring = getattr(deps, "_companion", None)
+    if wiring is None or not wiring.active:
+        reason = str(getattr(wiring, "reason", "") or "") if wiring is not None else "本副本没有内核接线"
+        return None, json_response({
+            "ok": False, "state": "unavailable", "kernel": wiring.status() if wiring is not None else {},
+            "error": f"陪伴内核未就绪，无法管理角色与记忆。{reason}",
+        })
+    return wiring, None
+
+
+async def _companion_actor(deps: Any, wiring: Any, character_id: str, subject_id: str) -> dict:
+    """按 Dashboard 校验过的参数构造服务端 Actor（记忆/角色归属的服务端事实）。"""
+    runtime = deps._require_runtime()
+    scope = runtime.scope
+    character = str(character_id or "").strip()
+    if not character:
+        raise ValueError("请先在「角色与记忆」创建并选择角色")
+    peers = list(runtime.settings.love_peers)
+    subject = str(subject_id or "").strip() or (peers[0] if peers else "")
+    if not subject:
+        raise ValueError("该实例还没有获准的联系人（最亲密名单），无法确定归属主体")
+    if subject not in set(peers):
+        raise ValueError("主体必须在该实例的获准名单（最亲密名单）内")
+    # 角色缺失/禁用/归属不明由内核以契约错误码拒绝（not_found / forbidden），原样上抛。
+    return await wiring.app.actors.for_subject(
+        scope, character, subject, channel="qq", conversation_kind="private"
+    )
+
+
+def _make_companion_status(deps: Any) -> Callable[..., Any]:
     async def handler() -> Any:
-        if not action:
-            return json_response(deps.pet_chat_devices())
-        body = await _read_body(request)
-        if body is None:
-            return error_response("请求体必须是 JSON 对象", 400)
-        method = deps.pet_chat_device_issue if action == "issue" else deps.pet_chat_device_revoke
-        return json_response(await method(body))
+        wiring = getattr(deps, "_companion", None)
+        if wiring is None:
+            return json_response({"ok": False, "state": "unavailable", "reason": "本副本没有内核接线"})
+        payload = wiring.status()
+        payload["ok"] = payload.get("state") == "ready"
+        return json_response(payload)
     return handler
 
 
-def _make_core_admin(deps: Any, mutation: bool = False) -> Callable[..., Any]:
+def _make_companion_roles(deps: Any, action: str = "") -> Callable[..., Any]:
     async def handler() -> Any:
-        getter = getattr(getattr(deps, "context", None), "get_registered_star", None)
-        meta = getter("astrbot_plugin_denia_core") if callable(getter) else None
-        service = getattr(getattr(meta, "star_cls", None), "admin_service_v1", None)
-        if getattr(service, "protocol_version", None) != 1 or getattr(service, "closed", True):
-            return json_response({"ok": False, "available": False, "error": "核心管理服务未就绪，请启用支持 v1 管理接口的达妮娅核心插件。"})
-        selected = _selected_runtime(deps)
-        scope = selected.scope if selected is not None else ""
+        wiring, early = _companion_wiring_or_error(deps)
+        if early is not None:
+            return early
         try:
-            if mutation:
+            scope = deps._require_runtime().scope
+            app = wiring.app
+            if not action:
+                roles = _companion_records(await app.roles.list(scope))
+                return json_response({
+                    "ok": True, "scope_id": scope, "roles": roles,
+                    "default_character_id": deps.companion_default_character(scope),
+                    "kernel": wiring.status(),
+                })
+            body = await _read_body(request)
+            if body is None:
+                return error_response("请求体必须是 JSON 对象", 400)
+            if action == "create":
+                definition = {
+                    "display_name": str(body.get("display_name") or ""),
+                    "persona_text": str(body.get("persona_text") or ""),
+                    "style_text": str(body.get("style_text") or ""),
+                    "relationship_boundaries": str(body.get("relationship_boundaries") or ""),
+                }
+                if not definition["display_name"].strip():
+                    return error_response("请填写角色名称", 400)
+                role = _companion_record(await app.roles.create(scope, definition))
+                return json_response({"ok": True, "role": role})
+            character_id = str(body.get("character_id") or "")
+            if not character_id:
+                return error_response("缺少参数 character_id", 400)
+            if action == "update":
+                changes = body.get("changes")
+                allowed = {"display_name", "persona_text", "style_text", "relationship_boundaries", "enabled"}
+                if not isinstance(changes, dict) or not changes or not set(changes) <= allowed:
+                    return error_response("changes 无效或不含允许修改的字段", 400)
+                role = _companion_record(
+                    await app.roles.update(scope, character_id, changes, body.get("expected_revision")))
+                return json_response({"ok": True, "role": role})
+            return error_response("未知的角色操作", 400)
+        except Exception as error:  # noqa: BLE001
+            mapped = _companion_error_response(error)
+            if mapped is not None:
+                return mapped
+            logger.warning("[companion] 角色操作失败：%s", type(error).__name__)
+            return json_response({"ok": False, "error": "角色操作未成功，请刷新并检查内核日志。"})
+    return handler
+
+
+def _make_companion_memories(deps: Any, action: str = "") -> Callable[..., Any]:
+    async def handler() -> Any:
+        wiring, early = _companion_wiring_or_error(deps)
+        if early is not None:
+            return early
+        try:
+            runtime = deps._require_runtime()
+            if action:
                 body = await _read_body(request)
                 if body is None:
                     return error_response("请求体必须是 JSON 对象", 400)
-                result = await service.mutate(scope, body)
+                character_id = str(body.get("character_id") or "")
+                subject_id = str(body.get("subject_id") or "")
             else:
-                result = service.snapshot(scope, _query_str(request, "who", ""), offset=_query_int(request, "offset", 0, low=0, high=100000))
-            return json_response(result)
+                character_id = _query_str(request, "character_id", "")
+                subject_id = _query_str(request, "subject_id", "")
+            actor = await _companion_actor(deps, wiring, character_id, subject_id)
+            app = wiring.app
+            if not action:
+                query = _query_str(request, "q", "")
+                limit = _query_int(request, "limit", 50, low=1, high=200)
+                items = _companion_records(await app.memories.search(actor, query, limit=limit))
+                return json_response({"ok": True, "scope_id": runtime.scope,
+                                      "subject_id": actor["subject_id"], "memories": items})
+            if action == "create":
+                text = str(body.get("text") or "").strip()
+                if not text:
+                    return error_response("请填写记忆内容", 400)
+                record = {
+                    "text": text,
+                    # Dashboard 写入按 A 的来源枚举记 "user"（模型内置工具才记 "model"）
+                    "source": str(body.get("source") or "user"),
+                    # 可见范围只有 subject / character 两种（内核不认 "private"）
+                    "visibility": str(body.get("visibility") or "subject"),
+                }
+                if record["visibility"] not in ("subject", "character"):
+                    return error_response("visibility 只支持 subject / character", 400)
+                memory = _companion_record(await app.memories.create(actor, record))
+                return json_response({"ok": True, "memory": memory})
+            memory_id = str(body.get("memory_id") or "")
+            if not memory_id:
+                return error_response("缺少参数 memory_id", 400)
+            expected = body.get("expected_revision")
+            if action == "update":
+                changes = body.get("changes")
+                allowed = {"text", "visibility"}
+                if not isinstance(changes, dict) or not changes or not set(changes) <= allowed:
+                    return error_response("changes 无效或不含允许修改的字段", 400)
+                memory = _companion_record(await app.memories.update(actor, memory_id, changes, expected))
+            elif action == "archive":
+                memory = _companion_record(await app.memories.archive(actor, memory_id, expected))
+            elif action == "restore":
+                memory = _companion_record(await app.memories.restore(actor, memory_id, expected))
+            else:
+                return error_response("未知的记忆操作", 400)
+            return json_response({"ok": True, "memory": memory})
         except ValueError as error:
-            return json_response({"ok": False, "available": True, "error": str(error)[:200]})
-        except Exception as error:
-            logger.warning("[core-admin] 核心管理操作失败：%s", type(error).__name__)
-            return json_response({"ok": False, "available": True, "error": "核心管理操作未成功，请刷新并检查服务日志。"})
+            return error_response(str(error)[:200], 400)
+        except Exception as error:  # noqa: BLE001
+            mapped = _companion_error_response(error)
+            if mapped is not None:
+                return mapped
+            logger.warning("[companion] 记忆操作失败：%s", type(error).__name__)
+            return json_response({"ok": False, "error": "记忆操作未成功，请刷新并检查内核日志。"})
+    return handler
+
+
+def _make_companion_devices(deps: Any, action: str = "") -> Callable[..., Any]:
+    async def handler() -> Any:
+        # 此处仍经宿主 Dashboard 鉴权；设备凭据不能访问此管理入口。
+        try:
+            if not action:
+                builder = getattr(deps, "companion_devices", None)
+                if not callable(builder):
+                    return json_response({"ok": False, "error": "设备管理不可用"})
+                response = json_response(await builder())
+            else:
+                body = await _read_body(request)
+                if body is None:
+                    return error_response("请求体必须是 JSON 对象", 400)
+                builder = getattr(deps, "companion_device_" + action, None)
+                if not callable(builder):
+                    return error_response("设备管理不可用", 404)
+                response = json_response(await builder(body))
+            # 一次性凭据与设备列表均不可由浏览器或中间代理缓存。
+            headers = getattr(response, "headers", None)
+            if headers is not None:
+                headers["Cache-Control"] = "no-store"
+            return response
+        except Exception as error:  # noqa: BLE001
+            mapped = _companion_error_response(error)
+            if mapped is not None:
+                return mapped
+            logger.warning("[companion] 设备操作失败：%s", type(error).__name__)
+            return json_response({"ok": False, "error": "设备操作未成功，请检查服务日志。"})
+    return handler
+
+
+# ---- 名单（聊天许可 / 亲密对象）------------------------------------------------
+
+
+def _make_companion_access(deps: Any, action: str = "") -> Callable[..., Any]:
+    """聊天许可名单与亲密对象名单的读写入口（**同一个服务端判定**）。
+
+    - ``chat_roster_mode``：
+      - ``unconfigured``＝未配置（名单不生效，放行全部主体）；
+      - ``allow_list``＝已配置（名单是硬约束，**空名单＝谁都不许聊**）。
+    - 名单里的 id 是**主体 id**（QQ 号 / 主体标识），按当前实例生效。
+    - **亲密对象名单的权威来源＝设置里的「最亲密名单」（``love_peers``）**：
+      恋爱日记可见性、设备配对资格、主动消息与 owner 判定读的都是它；
+      这里写它、内核里那份只是镜像（不再维护第二个同义名单）。
+    - 亲密对象**不推导**聊天许可：两件事各自独立。
+    """
+
+    async def handler() -> Any:
+        wiring, early = _companion_wiring_or_error(deps)
+        if early is not None:
+            return early
+        try:
+            scope = deps._require_runtime().scope
+            access = wiring.app.access
+            if not action:
+                snapshot = await access.snapshot(scope)
+                snapshot["intimate"] = deps.companion_intimate_subjects(scope)
+                snapshot["intimate_source"] = "love_peers"
+                return json_response({
+                    "ok": True, "scope_id": scope, **snapshot, "kernel": wiring.status(),
+                })
+            body = await _read_body(request)
+            if body is None:
+                return error_response("请求体必须是 JSON 对象", 400)
+            mode = str(body.get("chat_roster_mode") or "").strip()
+            if mode not in (MODE_UNCONFIGURED, MODE_ALLOW_LIST):
+                return error_response(
+                    "chat_roster_mode 只能是 unconfigured（未配置）或 allow_list（白名单）", 400
+                )
+            roster = body.get("chat_roster")
+            if roster is None:
+                roster = []
+            if not isinstance(roster, list) or any(not isinstance(item, str) for item in roster):
+                return error_response("chat_roster 必须是字符串列表", 400)
+            intimate = body.get("intimate")
+            if intimate is None:
+                intimate = []
+            if not isinstance(intimate, list) or any(not isinstance(item, str) for item in intimate):
+                return error_response("intimate 必须是字符串列表", 400)
+            if mode == MODE_UNCONFIGURED:
+                await access.clear_chat_roster(scope)
+            else:
+                await access.set_chat_roster(scope, roster, configured=True)
+            saved = await deps.companion_set_intimate_subjects(scope, intimate)
+            if not saved.get("ok"):
+                return json_response({
+                    "ok": False,
+                    "error": str(saved.get("error") or "亲密对象名单保存未成功，请检查设置与内核日志。"),
+                })
+            snapshot = await access.snapshot(scope)
+            snapshot["intimate"] = deps.companion_intimate_subjects(scope)
+            snapshot["intimate_source"] = "love_peers"
+            return json_response({"ok": True, "scope_id": scope, **snapshot})
+        except ValueError as error:
+            return error_response(str(error), 400)
+        except Exception as error:  # noqa: BLE001
+            mapped = _companion_error_response(error)
+            if mapped is not None:
+                return mapped
+            logger.warning("[companion] 名单保存失败：%s", type(error).__name__)
+            return json_response({"ok": False, "error": "名单保存未成功，请刷新后重试。"})
+
+    return handler
+
+
+def _make_companion_default_character(deps: Any, action: str = "") -> Callable[..., Any]:
+    """设置本实例的默认角色（QQ 接管、主动消息都用它）。
+
+    映射键＝**实例 scope**（与面板/角色/设备同一把钥匙），用户不需要手写键；
+    当前默认角色在 ``companion/roles`` 的返回里带 ``default_character_id``。
+    """
+
+    async def handler() -> Any:
+        wiring, early = _companion_wiring_or_error(deps)
+        if early is not None:
+            return early
+        try:
+            scope = deps._require_runtime().scope
+            body = await _read_body(request)
+            if body is None:
+                return error_response("请求体必须是 JSON 对象", 400)
+            character_id = str(body.get("character_id") or "").strip()
+            if not character_id:
+                return error_response("缺少参数 character_id", 400)
+            result = await deps.companion_set_default_character(scope, character_id)
+            if not result.get("ok"):
+                return json_response({
+                    "ok": False,
+                    "error": str(result.get("error") or "默认角色设置未成功，请刷新后重试。"),
+                })
+            return json_response({"ok": True, **result})
+        except ValueError as error:
+            return error_response(str(error), 400)
+        except Exception as error:  # noqa: BLE001
+            mapped = _companion_error_response(error)
+            if mapped is not None:
+                return mapped
+            logger.warning("[companion] 默认角色设置失败：%s", type(error).__name__)
+            return json_response({"ok": False, "error": "默认角色设置未成功，请刷新后重试。"})
+
     return handler
 
 
@@ -741,28 +1053,6 @@ def _make_social_preview(deps: Any) -> Callable[..., Any]:
             return json_response(payload)
         return error_response("kind 必须是 topic / share / chat", 400, endpoint="social/preview")
 
-    return handler
-
-
-def _make_pet_devices(deps: Any, action: str = "") -> Callable[..., Any]:
-    async def handler() -> Any:
-        # 此处仍经宿主 Dashboard 鉴权；设备凭据不能访问此管理入口。
-        if not action:
-            builder = getattr(deps, "pet_devices", None)
-            response = json_response(builder() if callable(builder) else {"ok": False, "error": "设备管理不可用"})
-        else:
-            body = await _read_body(request)
-            if body is None:
-                return error_response("请求体必须是 JSON 对象", 400)
-            builder = getattr(deps, "pet_device_" + action, None)
-            if not callable(builder):
-                return error_response("设备管理不可用", 404)
-            response = json_response(await builder(body))
-        # 一次性凭据与设备列表均不可由浏览器或中间代理缓存。
-        headers = getattr(response, "headers", None)
-        if headers is not None:
-            headers["Cache-Control"] = "no-store"
-        return response
     return handler
 
 

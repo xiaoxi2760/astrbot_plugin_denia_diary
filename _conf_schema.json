@@ -349,6 +349,42 @@
       }
     }
   },
+  "companion": {
+    "type": "object",
+    "description": "陪伴聊天内核",
+    "hint": "启用后聊天、主动生成与日记写作使用本插件的新角色人设（达妮娅陪伴）。内核未就绪时设备聊天会被明确拒绝；不读取任何旧核心数据或预设。",
+    "items": {
+      "enabled": {
+        "type": "bool",
+        "default": false,
+        "description": "启用陪伴聊天内核",
+        "hint": "关闭时 QQ 事件交还宿主，设备聊天拒绝新回合。"
+      },
+      "provider_id": {
+        "type": "string",
+        "default": "",
+        "description": "模型提供商 ID",
+        "hint": "留空＝使用该会话宿主模型。"
+      },
+      "default_characters": {
+        "type": "dict",
+        "default": {},
+        "description": "各实例的默认角色",
+        "hint": "{\"平台实例ID\": \"角色ID\"}；在面板「角色与记忆」创建角色后填入。主动消息用该角色生成。"
+      },
+      "max_tool_steps": {
+        "type": "int",
+        "default": 8,
+        "description": "单回合最大工具步数"
+      },
+      "turn_timeout_seconds": {
+        "type": "int",
+        "default": 90,
+        "description": "回合超时秒数",
+        "hint": "5-600 秒；超时的回合按 uncertain 处理，可查回。"
+      }
+    }
+  },
   "life": {
     "type": "object",
     "description": "今天的生活",
