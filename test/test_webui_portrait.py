@@ -367,8 +367,8 @@ class TestPortraitHandlers(TmpDirCase):
         )
         self.assertEqual([spec[2] for spec in portrait_routes], [("GET",), ("POST",), ("POST",), ("POST",), ("POST",)])
         self.assertEqual(
-            len(routes.ROUTES), 49,
-            "既有42条 + 实例列表、按实例图片上传和核心管理两条",
+            len(routes.ROUTES), 41,
+            "纯情绪日记 WebUI 路由共 41 条（已剥离桌宠设备与核心管理路由）",
         )
 
 

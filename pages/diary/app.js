@@ -45,9 +45,6 @@
     voiceStatus: "voice/status",
     settings: "settings",
     settingsReset: "settings/reset",
-    petDevices: "pet/devices",
-    petDeviceIssue: "pet/devices/issue",
-    petDeviceRevoke: "pet/devices/revoke",
     portrait: "portrait",
     portraitUpload: "portrait/upload",
     portraitSelect: "portrait/select",
@@ -63,11 +60,6 @@
        且禁止拼 query，所以隔离模式必须换成 data_url 走 POST）。
        body: {scope_id, name, data_url} */
     portraitUploadData: "portrait/upload-data",
-    coreSnapshot: "core/snapshot",
-    coreAction: "core/action",
-    petChatDevices: "pet/chat-devices",
-    petChatDeviceIssue: "pet/chat-devices/issue",
-    petChatDeviceRevoke: "pet/chat-devices/revoke",
   };
 
   /* **不带 scope 的接口**：实例清单本身（拿它才能知道有哪些实例）。
@@ -84,8 +76,6 @@
     { key: "affinity", title: "熟悉度", note: "榜与档位" },
     { key: "proactive", title: "曲线与主动", note: "情绪曲线 + 主动消息" },
     { key: "social", title: "群社交", note: "登记 · 话题 · bot 短聊" },
-    { key: "core", title: "核心", note: "人设 · 历史 · 长期记忆 · 好感度与观测值" },
-    { key: "devices", title: "桌宠连接", note: "统一聊天 · 设备配对与撤销" },
     { key: "data", title: "数据", note: "坐标 · 数据文件" },
     { key: "settings", title: "设置", note: "全部配置项，改完即生效" },
   ];
@@ -753,14 +743,6 @@
       scopeId: function () { return scopeId; },
       /* 跨 scope 的草稿键前缀：视图按人存状态时加上它，两个实例的同名用户不串。 */
       scopeKey: function () { return scopeId ? scopeId + "|" : ""; },
-      /* 只有 legacy 实例支持桌宠设备 v1 */
-      isLegacyScope: function () {
-        if (!state.isolationEnabled) return true;
-        if (!scopeId) return false;
-        if (state.legacyScopeId && scopeId === state.legacyScopeId) return true;
-        var item = scopeItem(scopeId);
-        return !!(item && item.legacy);
-      },
       apiGet: function (key, params) { return apiGetScoped(scopeId, key, params); },
       apiPost: function (key, body) { return apiPostScoped(scopeId, key, body); },
       apiUpload: function (key, file) { return apiUploadScoped(scopeId, key, file); },
@@ -808,8 +790,6 @@
       affinity: global.createAffinityView,
       proactive: global.createProactiveView,
       social: global.createSocialView,
-      core: global.createCoreView,
-      devices: global.createChatDevicesView,
       data: global.createDataView,
       settings: global.createSettingsView,
     };

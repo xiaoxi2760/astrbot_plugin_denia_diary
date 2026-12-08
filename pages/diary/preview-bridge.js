@@ -291,14 +291,6 @@
               default: "private", editable: true, note: "", editor: "scope",
               options: ["owner", "private", "all"] },
           ] },
-        { path: "pet_bridge", key: "pet_bridge", type: "object", description: "桌宠状态同步",
-          hint: "离线预览不会启动真实监听器；实际设备管理在已登录面板完成。",
-          children: [
-            { path: "pet_bridge.enabled", key: "enabled", type: "bool", description: "开启设备状态服务", default: false, editable: true },
-            { path: "pet_bridge.host", key: "host", type: "string", description: "监听 IP", default: "127.0.0.1", editable: true },
-            { path: "pet_bridge.port", key: "port", type: "int", description: "状态服务端口", default: 6196, min: 1024, max: 65535, editable: true },
-            { path: "pet_bridge.agent_id", key: "agent_id", type: "string", description: "角色 ID", default: "yaya", editable: true },
-          ] },
         { path: "love_peers", key: "love_peers", type: "list", description: "最亲密名单",
           hint: "填用户 id（字符串）。名单内的人的私聊日记进入“恋爱日记”",
           default: [], editable: true, note: "" },
@@ -313,7 +305,6 @@
         state: { rhythm: "06:00|刚醒\n09:00|精神不错\n13:00|有点犯困\n18:00|晚饭后放松\n23:00|该睡了",
                  rhythm_weekend: "", late_night: "23:30-06:30" },
         scope: { mode: "private" },
-        pet_bridge: { enabled: false, host: "127.0.0.1", port: 6196, agent_id: "yaya" },
         love_peers: ["u_1001"], name_preference: { u_1001: "希" },
       },
       defaults: {
@@ -322,13 +313,12 @@
         diary: { max_chars: 1200, nudge_after_hour: 22, card_render: "pretty", card_style: "paper", card_font: "" },
         state: { rhythm: "06:00|刚醒\n09:00|精神不错\n23:00|该睡了" },
         scope: { mode: "private" },
-        pet_bridge: { enabled: false, host: "127.0.0.1", port: 6196, agent_id: "yaya" },
         love_peers: [], name_preference: {},
       },
       warnings: [],
       editable_paths: ["enabled", "timezone", "diary.max_chars", "diary.nudge_after_hour",
         "state.rhythm", "scope.mode", "panel.brand", "panel.brand_sub",
-        "love_peers", "name_preference", "pet_bridge.enabled", "pet_bridge.host", "pet_bridge.port", "pet_bridge.agent_id"],
+        "love_peers", "name_preference"],
       notices: ["关掉总开关后日记、小本本、状态、主动消息全部不可用（数据保留）。"],
     },
   };
@@ -450,21 +440,6 @@
   global.AstrBotPluginPage = {
     ready: function () { return Promise.resolve(); },
     apiGet: function (endpoint, params) {
-      if (endpoint === "pet/chat-devices") return Promise.resolve({
-        ok: true, available: true, protocol_version: 2, scope_id: (params || {}).scope_id || "personal", agent_id: "yaya",
-        subjects: [{id: "u_1001", nickname: "希"}], devices: [],
-        listener: {running: false, host: "127.0.0.1", port: 6196, error: "离线预览未启动连接服务。"},
-      });
-      if (endpoint === "core/snapshot") return Promise.resolve({
-        ok: true, protocol_version: 1, scope_id: (params || {}).scope_id || "", subject_id: (params || {}).who || "u_1001",
-        subjects: [{id: "u_1001", nickname: "希"}],
-        presets: [{id: "preview-persona", name: "达妮娅 · 预览人设", description: "仅用于页面预览", system_prompt: "这里显示核心所管理的人设提示词。", revision: "preview"}],
-        active: {preset_id: "preview-persona", namespace: "preview", revision: "preview"},
-        styles: [{key: "短", name: "日常对话", preset_id: "preview-persona", namespace: "preview"}],
-        memory: [{id: 1, value: "预览：喜欢在下雨时喝热咖啡。", importance: 0.7, revision: "preview"}],
-        archived_memory: [], history: [{role: "user", text: "今天一起看书吧。", created_at: "2026-10-29T09:00:00+08:00"}, {role: "assistant", text: "那你把窗边的位置留给我。", created_at: "2026-10-29T09:00:01+08:00"}],
-        affection: {score: 128}, observation: {balance: 30}, offset: 0, has_more: false,
-      });
       if (endpoint === "instances") {
         if (new URLSearchParams(location.search).get("instances") === "1") {
           return {ok: true, isolation_enabled: true, legacy_scope_id: "personal",
@@ -477,13 +452,6 @@
           ok: true, isolation_enabled: false, legacy_scope_id: "", items: [],
         });
       }
-      if (endpoint === "pet/devices") return Promise.resolve({
-        ok: true,
-        owners: ((((FAKE.settings || {}).values || {}).love_peers) || []).map(String),
-        agent_id: "yaya",
-        listener: { running: false, host: "127.0.0.1", port: 6196, error: "离线预览：没有连接或启动真实监听器。" },
-        devices: [],
-      });
       if (endpoint === "social") return Promise.resolve({
         ok: true, enabled: false, scope_mode: "private", self_names: [],
         groups: [], seen: [], decisions: [], config: {},
@@ -609,8 +577,6 @@
       return Promise.resolve(out);
     },
     apiPost: function (endpoint, body) {
-      if (endpoint === "pet/chat-devices/issue" || endpoint === "pet/chat-devices/revoke") return Promise.resolve({ok: false, error: "离线预览不会签发或撤销真实设备。"});
-      if (endpoint === "core/action") return Promise.resolve({ok: false, error: "离线预览不保存核心数据。"});
       /* 隔离模式下立绘上传走这个 JSON 接口（官方 bridge.upload 只收一个文件、
          且禁止拼 query，所以隔离模式必须换成 data_url 走 POST）。 */
       if (endpoint === "portrait/upload-data") {
@@ -631,16 +597,6 @@
         return Promise.resolve({ ok: true, id: upId, item: upItem });
       }
 
-      if (endpoint === "pet/devices/issue") return Promise.resolve({
-        ok: true, demo: true,
-        device_id: "preview-device",
-        agent_id: "yaya",
-        credential: "DEMO-ONLY-NOT-A-REAL-CREDENTIAL",
-        notice: "离线预览演示值，不是可用凭据，不会授权任何真实设备。",
-      });
-      if (endpoint === "pet/devices/revoke") return Promise.resolve({
-        ok: false, error: "离线预览不会撤销真实设备。",
-      });
       if (endpoint.indexOf("life/") === 0) {
         if (!body || body.date !== lifePreview.date || body.timezone !== lifePreview.timezone || body.expected_revision !== lifePreview.revision) {
           return Promise.resolve({ ok: false, conflict: true, error: "安排已变化，请刷新后检查。", snapshot: copyLife() });

@@ -17,7 +17,6 @@ class InstanceWeb(PluginCase):
             "bot_isolation": {"enable": True, "legacy_platform_id": "personal"},
             "life": {"enabled": False},
             "per_instance": {"official": {"diary": {"max_chars": 1400}}},
-            "pet_bridge": {"enabled": False},
         })
 
     async def call(self, plugin, name, scope="personal", body=None, query=None):
@@ -68,7 +67,7 @@ class InstanceWeb(PluginCase):
             self.assertEqual(plugin.config, before)
         asyncio.run(run())
 
-    def test_diary_api_and_device_api_follow_selected_scope(self):
+    def test_diary_api_follows_selected_scope(self):
         async def run():
             plugin = self.plugin()
             await plugin.diary_write(event("personal"), "PERSONAL_WEB")
@@ -78,11 +77,6 @@ class InstanceWeb(PluginCase):
                 response = await self.call(plugin, "diary_content", scope)
                 self.assertIn(own, str(response))
                 self.assertNotIn(other, str(response))
-            result = await self.call(plugin, "pet_devices", "official")
-            self.assertEqual(result["status"], 400)
-            with plugin._bind_runtime(plugin.resolve_runtime("official")):
-                self.assertFalse(plugin.pet_devices()["ok"])
-                self.assertFalse((await plugin.pet_device_issue({"name": "synthetic", "principal_id": "x"}))["ok"])
             self.assertIsNone(plugin._bound_runtime())
         asyncio.run(run())
 

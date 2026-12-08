@@ -20,6 +20,11 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+# 离线单测约定（web_api/_web.py 读）：机器上装了 astrbot 也不走真宿主 web API——
+# 这些测试断言的是桩形状。要验真宿主调用姿势的测试（test_web_api_contract）
+# 在自己的装载点临时清掉它。
+os.environ.setdefault("DIARY_WEB_OFFLINE", "1")
+
 _HERE = Path(__file__).resolve().parent
 for _path in (_HERE, _HERE.parent):
     if str(_path) not in sys.path:

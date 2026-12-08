@@ -108,20 +108,6 @@ class InstanceAcceptance(PluginCase):
             await plugin.terminate()
         asyncio.run(run())
 
-    def test_v1_device_cannot_read_or_issue_for_official(self):
-        async def run():
-            plugin = self.plugin(love_peers=["same-person"], pet_bridge={"enabled": True})
-            issued = await plugin.pet_device_issue({"name": "synthetic", "principal_id": "same-person"})
-            self.assertTrue(issued["ok"], issued)
-            binding = plugin._pet_authenticate(issued["credential"])
-            self.assertIsNotNone(binding)
-            self.runtime(plugin, "official")
-            modified = dict(binding, scope_id="official")
-            with self.assertRaises(PermissionError):
-                plugin._pet_snapshot(modified)
-            await plugin.terminate()
-        asyncio.run(run())
-
     def test_terminate_flushes_all_instances(self):
         async def run():
             plugin = self.plugin()

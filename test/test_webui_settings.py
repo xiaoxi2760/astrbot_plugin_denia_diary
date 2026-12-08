@@ -866,8 +866,8 @@ class TestSettingsResetAndErrors(TestSettingsHandlers):
         self.assertEqual([spec[2] for spec in reset_routes], [("POST",)])
         self.assertEqual([spec[1] for spec in reset_routes], ["settings_reset"])
         self.assertEqual(
-            len(self.routes.ROUTES), 49,
-            "既有42条 + 实例列表、按实例图片上传和核心管理两条",
+            len(self.routes.ROUTES), 41,
+            "纯情绪日记 WebUI 路由共 41 条（已剥离桌宠设备与核心管理路由）",
         )
 
     def test_get_carries_sections_and_problems(self) -> None:

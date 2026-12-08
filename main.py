@@ -85,9 +85,6 @@ from .core.imagery import Imagery
 from .core.greeting.store import GreetingStore
 from .core.life import Life
 from .core.notebook import Notebook, NotebookStore
-from .core.pet_state import DeviceStore, build_snapshot as build_pet_snapshot
-from .core.pet_state.chat_devices import ChatDeviceStore
-from .pet_bridge.server import PetStateServer
 from .core.proactive import Proactive
 from .core.proactive import diagnostics
 from .core.proactive.store import ProactiveStore
@@ -101,7 +98,6 @@ from .core.voice import listen as voice_listen_mod
 from .core.voice import artifacts as voice_artifacts_mod
 from .core.voice import status as voice_status_mod
 from .web_api import register_all
-from .integration.diary_service import DiaryServiceV1, EmptyDiary, NotebookWithoutFacts
 
 try:  # pragma: no cover - 取决于 AstrBot 版本（``extra_user_content_parts`` 的内容块类型）
     from astrbot.core.agent.message import TextPart
@@ -365,7 +361,6 @@ class DeniaDiary(Star):
             f"{PLUGIN_NAME}#runtime", default=None
         )
         self._settings_lock = asyncio.Lock()
-        self.integration_service_v1 = DiaryServiceV1(self)
         host_settings = settings_mod.load_settings(self.config)
         # 数据根固定在宿主插件数据目录（隔离只在其下开子目录，绝不越界）。
         self._manager = runtime_mod.DiaryRuntimeManager(
@@ -378,17 +373,6 @@ class DeniaDiary(Star):
         self._voice_states: dict[str, dict] = {}
         self._voice_artifacts: dict[str, str] = {}
         self._voice_ledger_path = self._host_layout.base_dir / voice_artifacts_mod.LEDGER_FILENAME
-        # 设备台账固定在宿主根目录（v1 通道只服务显式绑定的 legacy 实例）。
-        self._pet_devices = DeviceStore(self._host_layout.base_dir / "pet-devices.json")
-        self._pet_chat_devices = ChatDeviceStore(self._host_layout.base_dir / "pet-chat-devices.json")
-        self._pet_server = PetStateServer(self._pet_snapshot, self._pet_authenticate, v2_callbacks={
-            "authenticate": self._pet_v2_authenticate, "active": self._pet_v2_binding_active,
-            "capabilities": self._pet_v2_capabilities, "chat": self._pet_v2_chat, "query": self._pet_v2_query,
-        })
-        self._pet_bridge_lock = asyncio.Lock()
-        self._pet_listener_error = ""
-        self._pet_listener_config = None
-        self._pet_terminated = False
         self._patrol_seen: dict[str, float] = {}
         logger.info("[%s] 数据目录：%s", PLUGIN_NAME, self._host_layout.base_dir)
         for message in host_settings.warnings:
@@ -613,7 +597,6 @@ class DeniaDiary(Star):
 
     async def initialize(self) -> None:
         """插件加载后调用：重建主动消息的巡检 job（basic handler 只在内存注册表）。"""
-        self._pet_terminated = False
         self._host_layout.ensure()
         self._discover_instances()
         # schema 对齐自检（第 5.2 步对齐）：_conf_schema.json 与 core.settings 默认值表
@@ -626,7 +609,6 @@ class DeniaDiary(Star):
         await self._sweep_voice_artifacts()  # 上轮欠的账（重启丢失内存态也不欠）：启动先清一次
         await self._setup_proactive_job()
         await self._setup_life_loop()
-        await self._setup_pet_bridge()
 
     async def terminate(self) -> None:
         """插件卸载 / 热重载前调用：把熟悉度合并写窗口的增量冲到盘上（正常关闭不丢互动计数）。
@@ -635,10 +617,6 @@ class DeniaDiary(Star):
         第 20 步多了一件：本地出图的**常驻浏览器**要收掉——它是插件起的后台 Chromium 进程，
         没人管的话会一直挂在任务栏上占内存。
         """
-        await self.integration_service_v1.close()
-        async with self._pet_bridge_lock:
-            self._pet_terminated = True
-            await self._pet_server.stop()
         await self._stop_life_loop()
         # 熟悉度合并写窗口的增量：**每个实例各冲一次**（漏一个就丢一个实例的互动计数）
         for runtime in self._host_runtimes():
@@ -735,9 +713,6 @@ class DeniaDiary(Star):
             logger.warning("[%s] 配置降级：%s", PLUGIN_NAME, message)
         result["warnings"] = list(resolved.warnings)
         await self._setup_life_loop()
-        await self._setup_pet_bridge()
-        if self._pet_listener_error:
-            result["warnings"].append(self._pet_listener_error)
 
         # 4) 巡检间隔变了必须重建 job（basic handler 只在内存注册表，表达式不会自己变）
         #    时区变了也重建：job 上是**建的时候**那个 `timezone`，判定侧却读实时的
@@ -770,7 +745,7 @@ class DeniaDiary(Star):
         规矩：
 
         - 只接受 ``PER_INSTANCE_ALLOWED_KEYS`` 里的业务字段（宿主总开关、
-          ``data_dir``、``pet_bridge``、隔离路由本身都**不许**按实例改）；
+          ``data_dir``、隔离路由本身都**不许**按实例改）；
         - **合并不丢别人的改动**：只在当前配置副本上改这一个 scope 的那一份，
           其它 scope 的覆盖原样保留；
         - 整段在锁里做（两个实例同时保存不会互相覆盖）。
@@ -831,253 +806,6 @@ class DeniaDiary(Star):
                 await task
             except asyncio.CancelledError:
                 pass
-
-    async def _setup_pet_bridge(self) -> None:
-        """独立只读监听器，不修改宿主 Dashboard 鉴权或 QQ 路由。"""
-        async with self._pet_bridge_lock:
-            if self._pet_terminated:
-                return
-            host = self._host_settings
-            config = dict(host.pet_bridge)
-            config["enabled"] = host.enabled and bool(config.get("enabled"))
-            self._pet_listener_error = ""
-            if not config["enabled"]:
-                await self._pet_server.stop()
-                self._pet_listener_config = config
-                return
-            previous = self._pet_server
-            was_running = previous.status().get("running")
-            previous_config = self._pet_listener_config or previous.status()
-            if was_running and all(config[key] == previous_config.get(key) for key in ("host", "port")):
-                self._pet_listener_config = config
-                return
-            candidate = PetStateServer(self._pet_snapshot, self._pet_authenticate) if was_running else previous
-            try:
-                await candidate.start(config["host"], config["port"])
-                if not candidate.status().get("running"):
-                    raise RuntimeError("listener unavailable")
-            except Exception:
-                await candidate.stop()
-                self._pet_listener_error = (
-                    "新地址未启动，原监听仍在运行，请检查端口占用。" if was_running else
-                    "桌宠状态服务未启动，请检查端口占用与 aiohttp 依赖。"
-                )
-                logger.warning("[%s] %s", PLUGIN_NAME, self._pet_listener_error)
-                return
-            self._pet_server = candidate
-            self._pet_listener_config = config
-            if previous is not candidate:
-                await previous.stop()
-
-    def _v1_scope(self) -> str | None:
-        """v1 设备通道允许的作用域。
-
-        - ``None`` → v1 **已关闭**（隔离开启但没配 legacy 归属：不认领旧设备）；
-        - ``""`` → 不限制（隔离关闭，老行为）；
-        - 其余 → 只有那个显式绑定的 legacy 实例能用。
-        """
-        if not self._manager.isolation_on:
-            return ""
-        return self._manager.legacy_platform_id or None
-
-    def _pet_authenticate(self, credential: str) -> dict | None:
-        host = self._host_settings
-        if not host.enabled or not host.pet_bridge.get("enabled"):
-            return None
-        scope = self._v1_scope()
-        if scope is None:
-            return None  # 隔离开启但没绑 legacy：v1 关闭，不认领旧设备
-        runtime = self._manager.resolve(scope)
-        if runtime is None:
-            return None
-        binding = self._pet_devices.authenticate(credential)
-        if not binding:
-            return None
-        if binding.get("principal_id") not in runtime.settings.love_peers:
-            return None
-        if binding.get("agent_id") != host.pet_bridge.get("agent_id"):
-            return None
-        return {**binding, "scope_id": scope}
-
-    def _pet_snapshot(self, binding: dict) -> dict:
-        host = self._host_settings
-        scope = self._v1_scope()
-        if scope is None:
-            raise PermissionError("设备通道未绑定到任何实例，已停止服务")
-        runtime = self._manager.resolve(scope)
-        if runtime is None:
-            raise PermissionError("原有实例归属不可用")
-        if (
-            not host.enabled
-            or not host.pet_bridge.get("enabled")
-            or binding.get("principal_id") not in runtime.settings.love_peers
-            or binding.get("agent_id") != host.pet_bridge.get("agent_id")
-        ):
-            raise PermissionError("设备无权读取当前角色")
-        if scope and str(binding.get("scope_id") or "") != scope:
-            # 客户端改了 scope：拒绝，不拿另一个实例的凭据读别人的数据
-            raise PermissionError("设备无权读取当前角色")
-        return build_pet_snapshot(
-            runtime.life, runtime.state, runtime.settings, binding, datetime.now(runtime.settings.zone())
-        )
-
-    def _v1_admin_allowed(self) -> bool:
-        bound = self._bound_runtime()
-        return self._v1_scope() is not None and (bound is None or bound.legacy)
-
-    def pet_devices(self) -> dict:
-        if not self._v1_admin_allowed():
-            return {"ok": False, "error": "v1 设备通道仅支持显式绑定的原有实例。"}
-        runtime = self._manager.resolve(self._v1_scope())
-        if runtime is None:
-            return {"ok": False, "error": "原有实例归属不可用。"}
-        config = self._host_settings.pet_bridge
-        listener = dict(self._pet_server.status())
-        if not listener.get("running"):
-            listener.update(host=config["host"], port=config["port"])
-        listener.update(configured_host=config["host"], configured_port=config["port"],
-                        error=self._pet_listener_error or listener.get("error") or "")
-        try:
-            devices = self._pet_devices.list_devices()
-        except Exception:
-            return {"ok": False, "error": "设备登记文件不可用，已停止配对。请保留原文件并检查。"}
-        return {
-            "ok": True, "owners": list(runtime.settings.love_peers),
-            "agent_id": config["agent_id"], "listener": listener, "devices": devices,
-        }
-
-    async def pet_device_issue(self, body: dict) -> dict:
-        principal = body.get("principal_id")
-        name = body.get("name")
-        host = self._host_settings
-        scope = self._v1_scope()
-        if scope is None or not self._v1_admin_allowed():
-            return {
-                "ok": False,
-                "error": "多 Bot 隔离已开启但未绑定 legacy 实例，v1 设备通道已关闭。",
-            }
-        if not host.enabled:
-            return {"ok": False, "error": "插件总开关已关闭。"}
-        runtime = self._manager.resolve(scope)
-        if runtime is None:
-            return {"ok": False, "error": "原有实例归属不可用。"}
-        if not isinstance(principal, str) or principal not in runtime.settings.love_peers:
-            return {"ok": False, "error": "只能为已配置的主人配对，请先设置最亲密名单。"}
-        if not isinstance(name, str) or not name.strip() or len(name) > 60:
-            return {"ok": False, "error": "设备名请填写 1 到 60 个字。"}
-        try:
-            result = self._pet_devices.issue(
-                name=name.strip(), principal_id=principal,
-                agent_id=host.pet_bridge["agent_id"], now=self._now(),
-            )
-            return {**result, "ok": True, "scope_id": scope}
-        except Exception:
-            return {"ok": False, "error": "无法签发设备凭据，请检查设备上限与登记文件。"}
-
-    async def pet_device_revoke(self, body: dict) -> dict:
-        if not self._v1_admin_allowed():
-            return {"ok": False, "error": "v1 设备通道仅支持显式绑定的原有实例。"}
-        device_id = body.get("device_id")
-        if not isinstance(device_id, str) or not 1 <= len(device_id) <= 64:
-            return {"ok": False, "error": "设备标识无效。"}
-        try:
-            changed = self._pet_devices.revoke(device_id)
-            return {"ok": bool(changed), **({} if changed else {"error": "设备不存在或已撤销。"})}
-        except Exception:
-            return {"ok": False, "error": "撤销未成功，请检查设备登记文件。"}
-
-    def _chat_core_service(self):
-        getter = getattr(self.context, "get_registered_star", None)
-        meta = getter("astrbot_plugin_denia_core") if callable(getter) else None
-        if meta is None or not getattr(meta, "activated", True):
-            return None
-        service = getattr(getattr(meta, "star_cls", None), "chat_service_v2", None)
-        if getattr(service, "protocol_version", None) != 2 or getattr(service, "closed", True):
-            return None
-        return service
-
-    def _pet_v2_binding_active(self, binding):
-        host = self._host_settings
-        if not host.enabled or not host.pet_bridge.get("enabled") or not self._manager.isolation_on:
-            return False
-        if binding.get("agent_id") != host.pet_bridge.get("agent_id") or not self._pet_chat_devices.is_active(binding):
-            return False
-        if self._manager.resolve(binding.get("scope_id")) is None:
-            return False
-        service = self._chat_core_service()
-        if service is None:
-            raise RuntimeError("Core chat service is temporarily unavailable")
-        return bool(service.plugin.manager.isolation_on)
-
-    def _pet_v2_authenticate(self, credential):
-        binding = self._pet_chat_devices.authenticate(credential)
-        if binding is None:
-            return None
-        if not self._pet_v2_binding_active(binding):
-            raise PermissionError("Device binding is no longer active")
-        return binding
-
-    def _pet_v2_capabilities(self, binding):
-        service = self._chat_core_service()
-        if service is None:
-            raise RuntimeError("Core chat service is temporarily unavailable")
-        return service.capabilities(binding)
-
-    async def _pet_v2_chat(self, binding, text, request_id):
-        service = self._chat_core_service()
-        if service is None:
-            raise RuntimeError("Core chat service is temporarily unavailable")
-        return await service.chat(binding, text, request_id, authorize=lambda: self._pet_v2_binding_active(binding))
-
-    async def _pet_v2_query(self, binding, request_id):
-        service = self._chat_core_service()
-        if service is None:
-            raise RuntimeError("Core chat service is temporarily unavailable")
-        return await service.query(binding, request_id, authorize=lambda: self._pet_v2_binding_active(binding))
-
-    def pet_chat_devices(self):
-        if not self._manager.isolation_on:
-            return {"ok": False, "error": "统一聊天需要先开启两个插件的实例隔离，并指定旧数据所属实例。"}
-        runtime = self._require_runtime()
-        service = self._chat_core_service()
-        try:
-            devices = [item for item in self._pet_chat_devices.list_devices() if item["scope_id"] == runtime.scope]
-            subjects = service.subjects(runtime.scope) if service is not None else []
-        except Exception:
-            return {"ok": False, "error": "设备或核心实例归属不可用，请保留原文件并检查配置。"}
-        return {"ok": True, "available": service is not None, "scope_id": runtime.scope,
-                "agent_id": self._host_settings.pet_bridge["agent_id"], "subjects": subjects, "devices": devices,
-                "listener": self._pet_server.status(), "protocol_version": 2}
-
-    async def pet_chat_device_issue(self, body):
-        if not self._manager.isolation_on:
-            return {"ok": False, "error": "请先开启两个插件的实例隔离，再配对统一聊天设备。"}
-        if set(body) - {"scope_id", "name", "subject_id"}:
-            return {"ok": False, "error": "当前设备绑定只接受已有核心用户与设备名称。"}
-        service = self._chat_core_service()
-        if service is None:
-            return {"ok": False, "error": "核心聊天服务未就绪。"}
-        subject, name = body.get("subject_id"), body.get("name")
-        if not isinstance(subject, str) or not subject or not isinstance(name, str) or not 1 <= len(name.strip()) <= 60:
-            return {"ok": False, "error": "请选择已有核心用户，并填写 1 到 60 个字的设备名称。"}
-        try:
-            runtime = self._require_runtime()
-            target = service.describe_target(runtime.scope, subject, self._host_settings.pet_bridge["agent_id"])
-            return self._pet_chat_devices.issue(name, target, ["chat:write", "turn:read"], self._now())
-        except Exception:
-            return {"ok": False, "error": "配对未成功，请检查核心用户、当前预设、真实实例 ID 和设备登记文件。"}
-
-    async def pet_chat_device_revoke(self, body):
-        if not self._manager.isolation_on:
-            return {"ok": False, "error": "当前没有选定隔离实例。"}
-        runtime = self._require_runtime()
-        device_id = body.get("device_id")
-        try:
-            allowed = any(item["device_id"] == device_id and item["scope_id"] == runtime.scope for item in self._pet_chat_devices.list_devices())
-            changed = allowed and self._pet_chat_devices.revoke(device_id)
-            return {"ok": bool(changed), **({} if changed else {"error": "设备不属于当前实例、已撤销或登记文件不可用。"})}
-        except Exception:
-            return {"ok": False, "error": "撤销未成功，请检查设备登记文件。"}
 
     async def _setup_life_loop(self) -> None:
         """独立的轻量任务；规划不依赖联系人或主动消息，不阻塞插件加载。"""
@@ -2073,12 +1801,15 @@ Args:
         if req is None:
             return
         try:
-            await self.integration_service_v1.inject_request(event, req)
+            prepared = await self._prepare_diary_turn(event, req=req)
+            text = self._render_diary_text(prepared)
+            if text:
+                self._attach_hint(req, text)
         except Exception as error:
             logger.warning("[%s] 日记本轮准备失败，跳过注入：%s", PLUGIN_NAME, type(error).__name__)
 
     async def _prepare_diary_turn(self, event, *, query_text=None, req=None) -> dict:
-        """Prepare one event once, shared by the host hook and core takeover."""
+        """Prepare one diary turn and return prompt inputs."""
         session = self._session(event)
         if self._scope_denied_reason(session) or _has_cron_extra(event):
             return {}  # 主动轮素材已在 cron note，不当作新用户互动再次计数。
@@ -2103,20 +1834,19 @@ Args:
         comment = await self._comment_context(session)
         return {"session": session, "message": message, "comment": comment}
 
-    def _render_diary_text(self, prepared, *, features=None) -> str:
+    def _render_diary_text(self, prepared) -> str:
         if not prepared:
             return ""
-        features = features or {}
         session, message = prepared["session"], prepared["message"]
-        comment = prepared["comment"] if features.get("includeDiary", True) else ""
+        comment = prepared["comment"]
         text = compose.compose_prompt(
-            self.diary if features.get("includeDiary", True) else EmptyDiary(),
+            self.diary,
             session,
-            notebook=self.notebook if features.get("includeFacts", True) else NotebookWithoutFacts(self.notebook),
-            state=self.state if features.get("includeMood", True) else None,
-            affinity=self.affinity if features.get("includeAffinity", True) else None,
+            notebook=self.notebook,
+            state=self.state,
+            affinity=self.affinity,
             greeting=self.greeting,
-            life=self.life if features.get("includeLife", True) else None,
+            life=self.life,
             social=self.social,
             now=self._now(),
             # 被动轮的原文只做检索 query（小本本选题 / 日记素材相关性）；

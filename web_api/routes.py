@@ -27,11 +27,6 @@ RouteSpec = tuple[str, str, tuple[str, ...], str]
 """``(endpoint, handler 名, 方法, 描述)``——``endpoint`` 是不带前缀、不带前导斜杠的。"""
 
 ROUTES: tuple[RouteSpec, ...] = (
-    ("pet/chat-devices", "pet_chat_devices", ("GET",), "统一聊天 v2 设备与已有核心用户（管理鉴权）"),
-    ("pet/chat-devices/issue", "pet_chat_device_issue", ("POST",), "为当前实例已有核心用户签发 v2 聊天设备绑定"),
-    ("pet/chat-devices/revoke", "pet_chat_device_revoke", ("POST",), "撤销当前实例的 v2 设备凭据"),
-    ("core/snapshot", "core_snapshot", ("GET",), "核心管理：预设、历史、记忆、好感度与观测值（宿主管理鉴权）"),
-    ("core/action", "core_action", ("POST",), "核心管理操作（由核心服务校验并保存）"),
     ("instances", "instances", ("GET",), "管理面板可选择的 Bot 实例"),
     ("status", "status", ("GET",), "总览：情绪、作息、今日主动计数与文件体检"),
     ("life", "life", ("GET",), "今天的公开日常：计划、当前活动与进展"),
@@ -62,9 +57,6 @@ ROUTES: tuple[RouteSpec, ...] = (
     ("social/participant", "social_participant", ("POST",), "登记/更新/删除参与者（body: action=save|delete，真实 id，人或 bot 由主人标注）"),
     ("social/preview", "social_preview", ("POST",), "测试桩：生成候选/短聊判定预览，绝不发送真实消息"),
     ("voice/status", "voice_status", ("GET",), "语音能力与诊断：识别 / 合成 / 文件服务 / 最近事件"),
-    ("pet/devices", "pet_devices", ("GET",), "桌宠设备与状态监听器（管理面板）"),
-    ("pet/devices/issue", "pet_device_issue", ("POST",), "为主人签发一次显示的设备凭据"),
-    ("pet/devices/revoke", "pet_device_revoke", ("POST",), "撤销桌宠设备凭据"),
     ("settings", "settings_get", ("GET",), "设置页字段表、当前值与默认值"),
     ("settings", "settings_post", ("POST",), "保存设置（校验 → 备份 → 落盘 → 热生效）"),
     ("settings/reset", "settings_reset", ("POST",), "恢复默认设置"),

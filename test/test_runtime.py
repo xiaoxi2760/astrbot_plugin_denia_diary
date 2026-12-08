@@ -248,14 +248,13 @@ class TestPerInstanceConfig(RuntimeTestCase):
         self.assertFalse(scoped.enabled, "局部把总开关打开了")
 
     def test_host_fields_cannot_be_overridden(self) -> None:
-        """宿主级字段（数据目录 / 设备桥 / 隔离路由）不允许被 per_instance 覆盖。"""
+        """宿主级字段（数据目录 / 隔离路由）不允许被 per_instance 覆盖。"""
         config = {
             "bot_isolation": {"enable": True, "legacy_platform_id": ""},
             "data_dir": "keep-me",
             "per_instance": {
                 "scope-a": {
                     "data_dir": "hijack",
-                    "pet_bridge": {"enabled": True},
                     "bot_isolation": {"enable": False},
                     "timezone": "Asia/Tokyo",
                 }

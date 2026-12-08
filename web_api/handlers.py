@@ -54,12 +54,10 @@ MAX_AFFINITY_LIMIT = 200
 MAX_LOG_LIMIT = 500
 _request_runtime: ContextVar[Any] = ContextVar("diary_web_runtime", default=None)
 _POST_HANDLERS = {
-    "pet_chat_device_issue", "pet_chat_device_revoke",
-    "core_action",
     "life_generate", "life_replace", "life_record", "diary_comment_save",
     "diary_comment_publish", "diary_comment_withdraw", "diary_comment_delete",
     "diary_rewrite", "diary_delete", "diary_restore", "notebook_complete", "notebook_delete",
-    "social_group", "social_participant", "social_preview", "pet_device_issue", "pet_device_revoke",
+    "social_group", "social_participant", "social_preview",
     "settings_post", "settings_reset", "portrait_upload", "portrait_upload_data",
     "portrait_select", "portrait_delete", "imagery_generate",
 }
@@ -140,8 +138,6 @@ def _scoped_handler(deps: Any, name: str, handler: Callable[..., Any]) -> Callab
         runtime = deps.resolve_runtime(scope)
         if runtime is None:
             return error_response("实例归属不可用，请保留数据并检查配置", 400)
-        if manager.isolation_on and name.startswith("pet_device") and not runtime.legacy:
-            return error_response("现有 v1 桌宠设备仅绑定原有实例", 400)
         binding = _request_runtime.set((deps, runtime))
         try:
             binder = getattr(deps, "bind_runtime", None) or getattr(deps, "_bind_runtime")
@@ -155,11 +151,6 @@ def _scoped_handler(deps: Any, name: str, handler: Callable[..., Any]) -> Callab
 def build_handlers(deps: Any) -> dict[str, Callable[..., Any]]:
     """按 ``routes.ROUTES`` 的 handler 名产出闭包。``deps`` 就是插件实例。"""
     handlers = {
-        "pet_chat_devices": _make_pet_chat_devices(deps),
-        "pet_chat_device_issue": _make_pet_chat_devices(deps, "issue"),
-        "pet_chat_device_revoke": _make_pet_chat_devices(deps, "revoke"),
-        "core_snapshot": _make_core_admin(deps),
-        "core_action": _make_core_admin(deps, mutation=True),
         "status": _make_status(deps),
         "life": _make_life(deps),
         "life_generate": _make_life(deps, "generate"),
@@ -189,9 +180,6 @@ def build_handlers(deps: Any) -> dict[str, Callable[..., Any]]:
         "social_participant": _make_social_participant(deps),
         "social_preview": _make_social_preview(deps),
         "voice_status": _make_voice_status(deps),
-        "pet_devices": _make_pet_devices(deps),
-        "pet_device_issue": _make_pet_devices(deps, "issue"),
-        "pet_device_revoke": _make_pet_devices(deps, "revoke"),
         "settings_get": _make_settings_get(deps),
         "settings_post": _make_settings_post(deps),
         "settings_reset": _make_settings_reset(deps),
@@ -216,44 +204,6 @@ def build_handlers(deps: Any) -> dict[str, Callable[..., Any]]:
             return json_response({"ok": True, "isolation_enabled": False, "legacy_scope_id": "", "items": []})
         handlers["instances"] = instances
     return handlers
-
-
-def _make_pet_chat_devices(deps: Any, action: str = "") -> Callable[..., Any]:
-    async def handler() -> Any:
-        if not action:
-            return json_response(deps.pet_chat_devices())
-        body = await _read_body(request)
-        if body is None:
-            return error_response("请求体必须是 JSON 对象", 400)
-        method = deps.pet_chat_device_issue if action == "issue" else deps.pet_chat_device_revoke
-        return json_response(await method(body))
-    return handler
-
-
-def _make_core_admin(deps: Any, mutation: bool = False) -> Callable[..., Any]:
-    async def handler() -> Any:
-        getter = getattr(getattr(deps, "context", None), "get_registered_star", None)
-        meta = getter("astrbot_plugin_denia_core") if callable(getter) else None
-        service = getattr(getattr(meta, "star_cls", None), "admin_service_v1", None)
-        if getattr(service, "protocol_version", None) != 1 or getattr(service, "closed", True):
-            return json_response({"ok": False, "available": False, "error": "核心管理服务未就绪，请启用支持 v1 管理接口的达妮娅核心插件。"})
-        selected = _selected_runtime(deps)
-        scope = selected.scope if selected is not None else ""
-        try:
-            if mutation:
-                body = await _read_body(request)
-                if body is None:
-                    return error_response("请求体必须是 JSON 对象", 400)
-                result = await service.mutate(scope, body)
-            else:
-                result = service.snapshot(scope, _query_str(request, "who", ""), offset=_query_int(request, "offset", 0, low=0, high=100000))
-            return json_response(result)
-        except ValueError as error:
-            return json_response({"ok": False, "available": True, "error": str(error)[:200]})
-        except Exception as error:
-            logger.warning("[core-admin] 核心管理操作失败：%s", type(error).__name__)
-            return json_response({"ok": False, "available": True, "error": "核心管理操作未成功，请刷新并检查服务日志。"})
-    return handler
 
 
 # ---- 读 ----------------------------------------------------------------------
@@ -741,28 +691,6 @@ def _make_social_preview(deps: Any) -> Callable[..., Any]:
             return json_response(payload)
         return error_response("kind 必须是 topic / share / chat", 400, endpoint="social/preview")
 
-    return handler
-
-
-def _make_pet_devices(deps: Any, action: str = "") -> Callable[..., Any]:
-    async def handler() -> Any:
-        # 此处仍经宿主 Dashboard 鉴权；设备凭据不能访问此管理入口。
-        if not action:
-            builder = getattr(deps, "pet_devices", None)
-            response = json_response(builder() if callable(builder) else {"ok": False, "error": "设备管理不可用"})
-        else:
-            body = await _read_body(request)
-            if body is None:
-                return error_response("请求体必须是 JSON 对象", 400)
-            builder = getattr(deps, "pet_device_" + action, None)
-            if not callable(builder):
-                return error_response("设备管理不可用", 404)
-            response = json_response(await builder(body))
-        # 一次性凭据与设备列表均不可由浏览器或中间代理缓存。
-        headers = getattr(response, "headers", None)
-        if headers is not None:
-            headers["Cache-Control"] = "no-store"
-        return response
     return handler
 
 

@@ -14,7 +14,6 @@
 from __future__ import annotations
 
 import re
-import ipaddress
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -40,7 +39,6 @@ SUBSYSTEMS: tuple[str, ...] = ("diary", "notebook", "state", "proactive", "greet
 """子系统开关名（调试期可只关一块）。``social`` 是群社交（登记 / 话题 / bot 短聊）。"""
 
 INT_LIMITS: dict[str, tuple[int, int]] = {
-    "pet_bridge.port": (1024, 65535),
     "diary.edit_within_days": (1, 60),
     "diary.max_chars": (200, 20000),
     "diary.nudge_after_hour": (0, 23),
@@ -299,10 +297,6 @@ _VOICE_DEFAULTS: dict[str, Any] = {
 超时 / 分段 / 保留期的边界值解释权在 ``core.voice.speak`` 与 ``core.voice.artifacts``。"""
 
 
-_PET_BRIDGE_DEFAULTS: dict[str, Any] = {
-    "enabled": False, "host": "127.0.0.1", "port": 6196, "agent_id": "yaya",
-}
-
 _BOT_ISOLATION_DEFAULTS: dict[str, Any] = {
     "enable": False, "legacy_platform_id": "",
 }
@@ -321,12 +315,12 @@ PER_INSTANCE_ALLOWED_KEYS: tuple[str, ...] = (
 """``per_instance`` 里**允许**按 scope 覆盖的业务键（白名单）。
 
 只放**业务语义**的键：主人名单、称呼偏好、时区、面板文案、各子系统的参数。
-不放 ``data_dir``（数据搬家是宿主级操作）、``pet_bridge``（设备连接是宿主级）、
-``bot_isolation`` / ``per_instance``（隔离路由本身不能被局部改写）。
+不放 ``data_dir``（数据搬家是宿主级操作）、``bot_isolation`` / ``per_instance``
+（隔离路由本身不能被局部改写）。
 """
 
 PER_INSTANCE_FORBIDDEN_KEYS: tuple[str, ...] = (
-    "data_dir", "pet_bridge", "bot_isolation", "per_instance", "enabled",
+    "data_dir", "bot_isolation", "per_instance", "enabled",
 )
 """``per_instance`` 里**禁止**覆盖的宿主级键。
 
@@ -361,7 +355,6 @@ def default_config() -> dict[str, Any]:
         "social": dict(_SOCIAL_DEFAULTS),
         "greeting": _greeting_defaults(),
         "voice": dict(_VOICE_DEFAULTS),
-        "pet_bridge": dict(_PET_BRIDGE_DEFAULTS),
         "bot_isolation": dict(_BOT_ISOLATION_DEFAULTS),
         "per_instance": {},
         "outbound": dict(_OUTBOUND_DEFAULTS),
@@ -397,7 +390,6 @@ class Settings:
     social: Mapping[str, Any] = field(default_factory=lambda: dict(_SOCIAL_DEFAULTS))
     greeting: Mapping[str, Any] = field(default_factory=_greeting_defaults)
     voice: Mapping[str, Any] = field(default_factory=lambda: dict(_VOICE_DEFAULTS))
-    pet_bridge: Mapping[str, Any] = field(default_factory=lambda: dict(_PET_BRIDGE_DEFAULTS))
     bot_isolation: Mapping[str, Any] = field(default_factory=lambda: dict(_BOT_ISOLATION_DEFAULTS))
     per_instance: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     outbound: Mapping[str, Any] = field(default_factory=lambda: dict(_OUTBOUND_DEFAULTS))
@@ -541,7 +533,6 @@ def load_settings(raw: Mapping[str, Any] | None) -> Settings:
     greeting = _as_greeting(src.get("greeting"), warnings)
 
     voice = _as_voice(src.get("voice"), warnings)
-    pet_bridge = _as_pet_bridge(src.get("pet_bridge"), warnings)
     bot_isolation = _as_bot_isolation(src.get("bot_isolation"), warnings)
     per_instance = _as_per_instance(src.get("per_instance"), warnings)
 
@@ -569,7 +560,6 @@ def load_settings(raw: Mapping[str, Any] | None) -> Settings:
         social=dict(social),
         greeting=dict(greeting),
         voice=dict(voice),
-        pet_bridge=dict(pet_bridge),
         bot_isolation=dict(bot_isolation),
         per_instance={scope: dict(item) for scope, item in per_instance.items()},
         outbound=dict(outbound),
@@ -580,27 +570,6 @@ def load_settings(raw: Mapping[str, Any] | None) -> Settings:
 
 
 # ---- 单项处理 ----------------------------------------------------------------
-
-
-def _as_pet_bridge(value: Any, warnings: list[str]) -> dict[str, Any]:
-    raw = value if isinstance(value, Mapping) else {}
-    valid = value is None or isinstance(value, Mapping)
-    enabled = _as_bool(raw.get("enabled"), False, "pet_bridge.enabled", warnings)
-    host = _as_text(raw.get("host")) or "127.0.0.1"
-    try:
-        ipaddress.ip_address(host)
-    except ValueError:
-        host, valid = "127.0.0.1", False
-    port = raw.get("port", 6196)
-    if isinstance(port, bool) or not isinstance(port, int) or not 1024 <= port <= 65535:
-        port, valid = 6196, False
-    agent_id = _as_text(raw.get("agent_id")) or "yaya"
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", agent_id):
-        agent_id, valid = "yaya", False
-    if not valid:
-        warnings.append("pet_bridge 配置无效，已关闭设备监听并回落安全默认值")
-        enabled = False
-    return {"enabled": enabled, "host": host, "port": port, "agent_id": agent_id}
 
 
 def _as_bot_isolation(value: Any, warnings: list[str]) -> dict[str, Any]:
@@ -622,7 +591,7 @@ def _as_per_instance(value: Any, warnings: list[str]) -> dict[str, dict[str, Any
     - 顶层不是对象 → 整组丢弃（记 warning）；
     - 每个 scope 的覆盖不是对象 → 该 scope 丢弃；
     - 覆盖里的键必须是 :data:`PER_INSTANCE_ALLOWED_KEYS` 里的**业务键**；
-      宿主级键（``data_dir`` / ``pet_bridge`` / ``bot_isolation`` / ``per_instance``）
+      宿主级键（``data_dir`` / ``bot_isolation`` / ``per_instance``）
       与 ``enabled`` 一律丢弃并记 warning——
       **总开关关掉时，任何 scope 都不能被局部打开**。
     """

@@ -1402,25 +1402,6 @@ html[data-theme] {
   .life-view [data-act="plan-row"] { padding-left: 0; padding-right: 0; }
 }
 
-/* 设备配对在当前页完成；绑定信息和一次性凭据保持可读、可手选。 */
-.pet-devices-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
-.pet-listener-status { margin: 12px 0; }
-.pet-device-section { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--line, rgba(128,128,128,.18)); }
-.pet-device-issue-form { display: grid; grid-template-columns: minmax(160px,1fr) minmax(160px,1fr) auto; align-items: end; gap: 12px; margin: 12px 0; }
-.pet-device-form-field { display: grid; gap: 6px; min-width: 0; }
-.pet-device-form-field .set-input { width: 100%; box-sizing: border-box; }
-.pet-device-credential-box { margin-top: 16px; padding: 14px; border: 1px solid var(--line, rgba(128,128,128,.18)); border-radius: 12px; }
-.pet-device-credential-box > .pet-device-form-field { grid-template-columns: 100px minmax(0,1fr); align-items: center; margin: 10px 0; }
-.pet-device-credential { display: block; width: 100%; box-sizing: border-box; min-height: 74px; margin: 10px 0; font-family: monospace; resize: vertical; }
-.pet-device-copy-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
-.pet-device-row .row-main { min-width: 0; overflow-wrap: anywhere; }
-@media (max-width: 720px) {
-  .pet-device-issue-form { grid-template-columns: 1fr; }
-  .pet-device-issue-form > button { justify-self: start; }
-  .pet-devices-heading { flex-wrap: wrap; }
-}
-
-
 /* ---- 三端整合 P0：实例选择与页面内确认 ----
    沿用既有 token（--accent / --fg / --bg / --line），不另起一套视觉语言。 */
 

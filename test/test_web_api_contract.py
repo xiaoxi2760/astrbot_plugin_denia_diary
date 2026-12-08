@@ -18,6 +18,7 @@ from __future__ import annotations
 import ast
 import importlib.util
 import inspect
+import os
 import sys
 import types
 import unittest
@@ -68,6 +69,10 @@ def _load_shim(host: _FakeHost):
 
     saved = {name: sys.modules.get(name) for name in fake}
     sys.modules.update(fake)
+    # 本文件验的就是"真宿主调用姿势"：临时清掉离线开关（support.py 会设它），
+    # 让 _web 这次 reload 真的走到 astrbot.api.web 的假宿主分支。
+    offline_env = "DIARY_WEB_OFFLINE"
+    saved_env = os.environ.pop(offline_env, None)
     try:
         spec = importlib.util.spec_from_file_location("_web_contract_probe", WEB_PY)
         assert spec and spec.loader
@@ -75,6 +80,8 @@ def _load_shim(host: _FakeHost):
         spec.loader.exec_module(module)
         return module
     finally:
+        if saved_env is not None:
+            os.environ[offline_env] = saved_env
         for name, old in saved.items():
             if old is None:
                 sys.modules.pop(name, None)

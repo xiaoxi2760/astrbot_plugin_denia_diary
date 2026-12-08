@@ -354,7 +354,6 @@ CONFIG_GROUPS: tuple[tuple[str, str], ...] = (
     ("social", "群社交（登记 / 话题 / bot 短聊）"),
     ("greeting", "早晚安（问候识别与记录）"),
     ("voice", "语音（主动消息开口说）"),
-    ("pet_bridge", "桌宠状态同步（设备只读连接）"),
     ("bot_isolation", "多 Bot 隔离（按实例分目录）"),
     ("per_instance", "按实例覆盖（业务字段白名单）"),
     ("outbound", "出站文本清洗"),
@@ -381,7 +380,7 @@ CONFIG_SECTIONS: tuple[dict[str, Any], ...] = (
         "key": "life",
         "label": "生活",
         "description": "角色的公开日常、规划模型与失败重试上限、状态生图",
-        "groups": ("life", "imagery", "pet_bridge"),
+        "groups": ("life", "imagery"),
     },
     {
         "key": "proactive",

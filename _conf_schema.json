@@ -319,36 +319,6 @@
       }
     }
   },
-  "pet_bridge": {
-    "type": "object",
-    "description": "桌宠状态同步",
-    "hint": "只同步当前活动、下一项和情绪。默认关闭；设备凭据在设置页的桌宠设备卡签发，不使用管理面板密码。",
-    "items": {
-      "enabled": {
-        "type": "bool",
-        "default": false,
-        "description": "开启设备状态服务"
-      },
-      "host": {
-        "type": "string",
-        "default": "127.0.0.1",
-        "description": "监听 IP",
-        "hint": "127.0.0.1 仅本机；跨设备请明确填写手机局域网 IP 或 0.0.0.0，不会自动开放防火墙。"
-      },
-      "port": {
-        "type": "int",
-        "default": 6196,
-        "description": "状态服务端口",
-        "hint": "1024-65535，须与现有服务端口不同。"
-      },
-      "agent_id": {
-        "type": "string",
-        "default": "yaya",
-        "description": "角色 ID",
-        "hint": "配对后桌宠必须匹配这个角色 ID；更改后原设备失效。"
-      }
-    }
-  },
   "life": {
     "type": "object",
     "description": "今天的生活",
